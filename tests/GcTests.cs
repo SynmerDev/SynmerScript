@@ -25,6 +25,7 @@ public class HeapModules : Scripts
                 }
                 public int Read() => Value;
                 public int Combine(Big other) => Value * 100 + other.Value;
+                public static Big operator +(Big a, Big b) { a.Value = a.Combine(b); return a; }
             }
             public class Ring {
                 public int Value;
@@ -36,7 +37,15 @@ public class HeapModules : Scripts
             """, ["Big.Read=read", "Ring.Read=ringValue"], "--library");
         Main = Build("Graph", """
             using System;
-            struct Link { public int Weight; public Big? Target; }
+            struct Link {
+                public int Weight;
+                public Big? Target;
+                public Link(int n) {
+                    Target = Big.Make(n);
+                    Big.Churn();
+                    Weight = 2;
+                }
+            }
             public static class Graph {
                 static Big? pending;
                 static Ring? head;
@@ -53,6 +62,14 @@ public class HeapModules : Scripts
                     return link.Target;
                 }
                 static int Pair(Big a, Big b) => a.Value * 100 + b.Value;
+                static Link MakeLink() => new(40);
+                public static int Construct() {
+                    Link link = MakeLink();
+                    Big.Churn();
+                    return link.Target is Big b ? b.Value + link.Weight : -1;
+                }
+                static Big Current { get => Big.Make(11); set {} }
+                public static int Update() => (Current += new Big(22, true)).Value;
                 public static int Args(bool receiver) {
                     _ = Big.Make(80);
                     _ = Big.Make(81);
@@ -117,7 +134,7 @@ public class HeapModules : Scripts
                 public static Ring Fresh() => Ring.Make(7);
             }
             """, ["Graph.Seed=seed", "Graph.StackOnly=stack", "Graph.Args=args", "Graph.View=view",
-                "Graph.Inline=inline", "Graph.Guard=guard",
+                "Graph.Inline=inline", "Graph.Guard=guard", "Graph.Update=update", "Graph.Construct=construct",
                 "Graph.ExitScope=exit", "Graph.Cycle=cycle", "Graph.Head=head", "Graph.Clear=clear", "Graph.Fresh=fresh"],
             "--reference", FilePath("Pool.ref.dll"));
     }
@@ -167,6 +184,20 @@ public class GcTests(HeapModules scripts) : IClassFixture<HeapModules>
     {
         using var vm = scripts.Open();
         Assert.Equal(1122, vm.Call("args", receiver));
+    }
+
+    [Fact]
+    public void StructResultRootedDuringAndAfterConstruction()
+    {
+        using var vm = scripts.Open();
+        Assert.Equal(42, vm.Call("construct"));
+    }
+
+    [Fact]
+    public void OperatorKeepsGetterResultAcrossAllocation()
+    {
+        using var vm = scripts.Open();
+        Assert.Equal(1122, vm.Call("update"));
     }
 
     [Fact]

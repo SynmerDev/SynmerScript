@@ -203,10 +203,21 @@ internal sealed class Layouts
             // The initializer operation includes the conversion to the declared field type.
             var model = compiler.Model(initializer);
             var value = ((IFieldInitializerOperation)model.GetOperation(initializer)!).Value;
-            if (value is IDefaultValueOperation or IConversionOperation { Operand: IDefaultValueOperation })
-                continue;
+            if (value is IDefaultValueOperation) continue;
             if (!value.ConstantValue.HasValue)
+            {
+                // After specialization, identity and reference conversions preserve
+                // the zero representation of default. Boxing and unboxing do not.
+                if (value is IConversionOperation { OperatorMethod: null, Operand: IDefaultValueOperation operand })
+                {
+                    if (operand.Type == null) continue;
+                    var from = new Substitution(field.ContainingType).Type(operand.Type);
+                    if (SymbolEqualityComparer.Default.Equals(from, field.Type) ||
+                        from.IsReferenceType && field.Type.IsReferenceType) continue;
+                    CheckBoxing(from, field.Type, initializer);
+                }
                 throw Error(initializer, "Static fields require a constant initializer or default.");
+            }
 
             var data = bytes.AsSpan(Offsets[field]);
             switch (value.ConstantValue.Value)

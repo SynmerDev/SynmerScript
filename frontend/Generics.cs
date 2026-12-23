@@ -39,10 +39,19 @@ internal sealed class Substitution
             SymbolEqualityComparer.Default.Equals(m.OriginalDefinition, member.OriginalDefinition));
     }
 
-    public IMethodSymbol Method(IMethodSymbol method)
+    public IMethodSymbol Method(IMethodSymbol method, ITypeSymbol? constrainedTo = null)
     {
         if (arguments.Count == 0) return method;
         var definition = Member(method.ConstructedFrom);
+        // Close the interface before looking up its implementation. The constraint
+        // identifies the dispatch type even when it isn't a parameter of the member.
+        if (constrainedTo != null && method.IsStatic)
+        {
+            var owner = Type(constrainedTo);
+            if (owner.FindImplementationForInterfaceMember(definition) is not IMethodSymbol implementation)
+                throw new CompileException($"Missing static implementation of '{definition}' on '{owner}'.");
+            definition = implementation;
+        }
         return method.IsGenericMethod ? definition.Construct(method.TypeArguments.Select(Type).ToArray()) : definition;
     }
 }
@@ -88,6 +97,9 @@ partial class Compiler
     public static string MethodKey(IMethodSymbol method)
     {
         string id = method.OriginalDefinition.GetDocumentationCommentId()!;
+        // Roslyn omits the result type from the ID of an explicit conversion implementation.
+        if (method.OriginalDefinition.ExplicitInterfaceImplementations is [{ MethodKind: MethodKind.Conversion } conversion])
+            id += "~" + conversion.OriginalDefinition.GetDocumentationCommentId();
         if (!method.IsGenericMethod && !method.ContainingType.IsGenericType) return id;
         return $"{TypeKey(method.ContainingType)}::{id}<{string.Join(",", method.TypeArguments.Select(TypeKey))}>";
     }
@@ -145,10 +157,13 @@ partial class Compiler
         }
 
         var seen = new HashSet<INamedTypeSymbol>(SymbolEqualityComparer.Default);
+        var initializersByType = new Dictionary<INamedTypeSymbol, FieldInitializers>(SymbolEqualityComparer.Default);
         var work = new Queue<(ISymbol Symbol, int Depth)>();
         foreach (var type in Types) work.Enqueue((type, 0));
         int depth = 0;
         int specializations = 0;
+        Action<ITypeSymbol?> useType = Use;
+        Action<IMethodSymbol> useMethod = Call;
         foreach (string request in requests)
         {
             var symbol = RequestedInstance(request);
@@ -166,17 +181,15 @@ partial class Compiler
             }
             if (item.Symbol is INamedTypeSymbol type)
             {
-                Use(BaseClass(type));
-                foreach (var contract in type.AllInterfaces) Use(contract);
-                var binding = new Substitution(type);
+                UseBases(type);
                 foreach (var member in type.GetMembers())
                 {
                     if (member is IFieldSymbol field)
                     {
                         Use(field.Type);
-                        if (HasGenerics && !field.IsImplicitlyDeclared &&
+                        if (HasGenerics && field.IsStatic && !field.IsImplicitlyDeclared &&
                             Site(field) is VariableDeclaratorSyntax { Initializer: { } init })
-                            Scan(init, binding);
+                            Scan(Model(init).GetOperation(init)!, new Substitution(type));
                     }
                     if (member is not IMethodSymbol m || m.IsGenericMethod || type.TypeKind == TypeKind.Enum ||
                         m.IsImplicitlyDeclared && (m.MethodKind == MethodKind.StaticConstructor || type.IsValueType))
@@ -189,16 +202,36 @@ partial class Compiler
             else
             {
                 var method = (IMethodSymbol)item.Symbol;
-                Use(method.ReturnType);
-                foreach (var p in method.Parameters) Use(p.Type);
-                if (HasGenerics && !method.IsImplicitlyDeclared && !method.IsAbstract)
-                    Scan(Site(method), new Substitution(method.ContainingType, method));
+                UseSignature(method);
+                if (method.IsAbstract) continue;
+                var function = Methods[method];
+                var binding = function.Binding;
+                if (method.MethodKind == MethodKind.Constructor)
+                {
+                    var owner = method.ContainingType;
+                    if (!SymbolEqualityComparer.Default.Equals(function.Constructor?.ContainingType, owner))
+                    {
+                        if (!initializersByType.TryGetValue(owner, out var initializers))
+                        {
+                            initializers = InstanceInitializers(owner, binding);
+                            initializersByType.Add(owner, initializers);
+                            foreach (var (_, init) in initializers.Fields) Scan(init.Value, binding, initializers.Locals);
+                        }
+                        function.FieldInitializers = initializers;
+                    }
+                    if (function.Constructor != null) Call(function.Constructor);
+                    if (function.Initializer != null)
+                        foreach (var argument in function.Initializer.Arguments) Scan(argument, binding, function.Locals);
+                }
+                if (function.Body != null) Scan(function.Body, binding, function.Locals);
             }
         }
 
         void AddMethod(IMethodSymbol method)
         {
-            if (Methods.TryAdd(method, "$f" + Methods.Count)) work.Enqueue((method, depth));
+            if (Methods.ContainsKey(method)) return;
+            Methods.Add(method, BindMethod(method));
+            work.Enqueue((method, depth));
         }
 
         void Argument(ITypeSymbol argument)
@@ -207,6 +240,14 @@ partial class Compiler
             if (argument is not INamedTypeSymbol named || named.IsStatic || !IsScriptSymbol(named))
                 throw new CompileException($"Unsupported generic argument '{argument}'.");
             Use(argument);
+        }
+
+        void UseBases(INamedTypeSymbol type)
+        {
+            // Only reference types need runtime identity for their interfaces.
+            if (type.IsValueType) return;
+            Use(BaseClass(type));
+            foreach (var contract in type.AllInterfaces) Use(contract);
         }
 
         void Use(ITypeSymbol? symbol)
@@ -218,8 +259,7 @@ partial class Compiler
             if (exports.TryGetValue(TypeKey(type), out var import))
             {
                 ImportedInstances.Add(type, import);
-                Use(BaseClass(type));
-                foreach (var contract in type.AllInterfaces) Use(contract);
+                UseBases(type);
                 return;
             }
             if (type.DeclaringSyntaxReferences.IsEmpty)
@@ -228,52 +268,40 @@ partial class Compiler
             work.Enqueue((type, depth));
         }
 
+        void UseSignature(IMethodSymbol method)
+        {
+            Use(method.ReturnType);
+            foreach (var p in method.Parameters) Use(p.Type);
+        }
+
         void Call(IMethodSymbol method)
         {
             Use(method.ContainingType);
             if (!method.IsGenericMethod)
             {
+                // Local types enqueue all their non-generic methods. An imported
+                // signature can mention types hidden between two conversions.
+                if (!References.TryGetValue(method.ContainingAssembly, out var source) ||
+                    method.ContainingType.IsGenericType && !ImportedInstances.ContainsKey(method.ContainingType))
+                    return;
                 // A published body can call a private helper with no public link.
                 // Reuse the original field offsets and lower the helper in the consumer.
-                if (!VisibleToDerivedModule(method) && !method.IsAbstract &&
-                    References.TryGetValue(method.ContainingAssembly, out var source) && source.Sources != null &&
-                    (!method.ContainingType.IsGenericType || ImportedInstances.ContainsKey(method.ContainingType)))
+                if (!Linkable(method) && !method.IsAbstract && source.Sources != null)
                     AddMethod(method);
+                else UseSignature(method);
                 return;
             }
             foreach (var argument in method.TypeArguments) Argument(argument);
             if (functions.TryGetValue(MethodKey(method), out var provider))
-                ImportedMethods.TryAdd(method, provider);
+            {
+                if (ImportedMethods.TryAdd(method, provider)) UseSignature(method);
+            }
             else if (method.DeclaringSyntaxReferences.IsEmpty)
                 throw new CompileException($"Missing generic source or exported instance for '{method}'.");
             else AddMethod(method);
         }
 
-        void Scan(SyntaxNode node, Substitution binding)
-        {
-            var body = Model(node).GetOperation(node);
-            if (body == null) return;
-            foreach (var op in body.DescendantsAndSelf())
-            {
-                if (op.Type != null) Use(binding.Type(op.Type));
-                switch (op)
-                {
-                    case IInvocationOperation call: Call(binding.Method(call.TargetMethod)); break;
-                    case IObjectCreationOperation { Constructor: { } ctor }:
-                        if (!ctor.IsImplicitlyDeclared) Call(binding.Method(ctor));
-                        break;
-                    case IPropertyReferenceOperation property:
-                        Use(binding.Type(property.Property.ContainingType));
-                        if (property.Property.GetMethod is { } getter) Call(binding.Method(getter));
-                        if (property.Property.SetMethod is { } setter) Call(binding.Method(setter));
-                        break;
-                    case IMemberReferenceOperation member: Use(binding.Type(member.Member.ContainingType)); break;
-                    case IVariableDeclaratorOperation variable: Use(binding.Type(variable.Symbol.Type)); break;
-                    case IIsTypeOperation test: Use(binding.Type(test.TypeOperand)); break;
-                    case ITypePatternOperation pattern: Use(binding.Type(pattern.MatchedType)); break;
-                    case IDeclarationPatternOperation { MatchedType: { } match }: Use(binding.Type(match)); break;
-                }
-            }
-        }
+        void Scan(IOperation body, Substitution binding, List<ScriptLocal>? locals = null) =>
+            Analyze(body, binding, locals, useType, useMethod);
     }
 }

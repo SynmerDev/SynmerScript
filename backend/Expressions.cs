@@ -1,4 +1,5 @@
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Operations;
 using static Microsoft.CodeAnalysis.SpecialType;
 
@@ -6,7 +7,9 @@ namespace SynmerScript;
 
 partial class FunctionEmitter
 {
-    string Value(IOperation op)
+    // With a destination, emit a statement that writes an independent aggregate slot.
+    // Without one, emit an expression whose result can outlive evaluation of later operands.
+    string Value(IOperation op, Slot? destination = null)
     {
         var type = op.Type;
         if (type == null && op.ConstantValue is { HasValue: true, Value: null }) return I32(0);
@@ -17,34 +20,45 @@ partial class FunctionEmitter
             return Constants.Check(compiler, op, binding, executable: true)
                 ? Constant(Scalar(type), op.ConstantValue.Value) : "(unreachable)";
 
+        // Updates and short-circuit expressions produce a value in their own storage.
+        string CopyResult(string result) => destination is { } target ? Store(target, result) : result;
+
+        var place = destination?.Place;
         string value = op switch
         {
             IInstanceReferenceOperation instance when type.IsReferenceType => Receiver(instance),
             IPropertyReferenceOperation { Property.Name: "Length" } p when compiler.IsView(p.Instance?.Type) =>
                 $"(i32.load offset=4 {Value(p.Instance!)})",
-            _ when IsLocation(op) => Read(Location(op)),
-            IPropertyReferenceOperation p => PropertyGet(p),
-            IDefaultValueOperation => Default(type),
-            ITypeParameterObjectCreationOperation parameter => Create(parameter, parameter.Initializer),
-            IObjectCreationOperation creation => Create(creation, creation.Initializer),
-            IWithOperation copy => With(copy),
-            IInvocationOperation call => Invoke(call),
-            IConversionOperation conversion => Convert(conversion),
+            _ when IsLocation(op) => destination is { } slot ? Store(slot, Location(op).Place) : Read(Location(op)),
+            IPropertyReferenceOperation p => PropertyGet(p, place),
+            IDefaultValueOperation => Default(type, place),
+            ITypeParameterObjectCreationOperation parameter => Create(parameter, parameter.Initializer, place),
+            IObjectCreationOperation creation => Create(creation, creation.Initializer, place),
+            IWithOperation copy => With(copy, place),
+            IInvocationOperation call => Invoke(call, place),
+            IConversionOperation conversion => Convert(conversion, destination),
             IIsTypeOperation test => IsPattern(test.ValueOperand, test),
             IIsPatternOperation test => IsPattern(test.Value, test.Pattern),
-            ISwitchExpressionOperation selection => SwitchExpression(selection),
-            ICoalesceOperation { Value.Type: ITypeParameterSymbol } coalesce when type.IsValueType => Value(coalesce.Value),
-            ICoalesceOperation coalesce when type.IsReferenceType =>
-                Coalesce(Value(coalesce.Value), Value(coalesce.WhenNull)),
+            ISwitchExpressionOperation selection => SwitchExpression(selection, destination),
+            ICoalesceOperation coalesce => Coalesce(coalesce, type, destination),
+            IUnaryOperation { OperatorMethod: { } method } unary =>
+                Operator(binding.Method(method, unary.ConstrainedToType), unary.Syntax, unary.Operand, destination: place),
             IUnaryOperation unary => Unary(unary, Value(unary.Operand)),
+            IBinaryOperation { OperatorMethod: { } method,
+                OperatorKind: BinaryOperatorKind.ConditionalAnd or BinaryOperatorKind.ConditionalOr } binary =>
+                CopyResult(ConditionalOperator(binary, method)),
+            IBinaryOperation { OperatorMethod: { } method } binary =>
+                Operator(binding.Method(method, binary.ConstrainedToType), binary.Syntax, binary.LeftOperand, binary.RightOperand, place),
             IBinaryOperation binary => EvaluateBinary(binary),
             IConditionalOperation { IsRef: false } cond =>
-                $"(if (result {Representation(type)}) {Value(cond.Condition)} (then {Value(cond.WhenTrue)}) (else {Value(cond.WhenFalse!)}))",
-            ISimpleAssignmentOperation { IsRef: false } assign => Assign(op, assign.Target, assign.Value),
-            ICoalesceAssignmentOperation { Target.Type: ITypeParameterSymbol } assign when type.IsValueType => Value(assign.Target),
+                $"(if {(destination == null ? $"(result {Representation(type)})" : "")} {Value(cond.Condition)} " +
+                $"(then {Value(cond.WhenTrue, destination)}) (else {Value(cond.WhenFalse!, destination)}))",
+            ISimpleAssignmentOperation { IsRef: false } assign => CopyResult(Assign(op, assign.Target, assign.Value)),
+            ICoalesceAssignmentOperation { Target.Type: ITypeParameterSymbol } assign when type.IsValueType =>
+                Value(assign.Target, destination),
             ICoalesceAssignmentOperation assign when type.IsReferenceType => Assign(op, assign.Target, assign.Value),
-            ICompoundAssignmentOperation compound => Assign(op, compound.Target, compound.Value),
-            IIncrementOrDecrementOperation inc => Assign(op, inc.Target, null),
+            ICompoundAssignmentOperation compound => CopyResult(Assign(op, compound.Target, compound.Value)),
+            IIncrementOrDecrementOperation inc => CopyResult(Assign(op, inc.Target, null)),
             _ => throw Error(op.Syntax, $"Unsupported expression '{op.Kind}'.")
         };
         // Earlier operands and receivers may be needed across an allocating call in a later operand.
@@ -52,41 +66,79 @@ partial class FunctionEmitter
             ? Protect(type, value) : value;
     }
 
-    string Default(ITypeSymbol type)
+    string Zero(ITypeSymbol type, string place) => $"(memory.fill {place} (i32.const 0) {I32(Size(type))})";
+
+    string Default(ITypeSymbol type, string? destination = null)
     {
+        if (destination != null) return Zero(type, destination);
         if (!Aggregate(type)) return Constant(Scalar(type), null);
         var slot = Allocate(type);
-        return Block("i32", $"(memory.fill {slot.Place} (i32.const 0) {I32(Size(type))}) {slot.Place}");
+        return Block("i32", $"{Zero(type, slot.Place)} {slot.Place}");
     }
 
-    string Convert(IConversionOperation op)
+    string Convert(IConversionOperation op, Slot? destination)
     {
-        // Target-typed expressions are already bound with their concrete result type.
-        if (SymbolEqualityComparer.Default.Equals(op.Type, op.Operand.Type)) return Value(op.Operand);
-        if (op.Operand is IDefaultValueOperation { Type: null }) return Default(Closed(op.Type!));
-        if (compiler.IsView(op.Type)) return View(op);
-        if (op.OperatorMethod != null || op.Operand.Type == null)
+        if (op.Operand is IDefaultValueOperation { Type: null }) return Default(Closed(op.Type!), destination?.Place);
+        if (compiler.IsView(op.Type)) return View(op, destination);
+        // Overload selection belongs to the open body, storage to the closed one.
+        // A user conversion must run even if specialization unifies both types.
+        if (op.OperatorMethod is { } method)
+            return Operator(binding.Method(method, op.ConstrainedToType), op.Syntax, op.Operand, destination: destination?.Place);
+        if (op.Operand.Type == null)
             throw Error(op.Syntax, $"Unsupported conversion to '{op.Type}'.");
-        if ((op.Conversion.IsReference || op.Operand.Type is ITypeParameterSymbol || op.Type is ITypeParameterSymbol) &&
-            Closed(op.Type!) is INamedTypeSymbol { IsReferenceType: true } target && Closed(op.Operand.Type).IsReferenceType)
+        var from = Closed(op.Operand.Type);
+        var to = Closed(op.Type!);
+        if (destination != null && SymbolEqualityComparer.Default.Equals(from, to))
+            return Value(op.Operand, destination);
+        return StandardConversion(from, to, Value(op.Operand), op.IsChecked, op.Syntax, op);
+    }
+
+    string StandardConversion(ITypeSymbol from, ITypeSymbol to, string value, bool check, SyntaxNode site,
+        IConversionOperation? bound = null)
+    {
+        if (SymbolEqualityComparer.Default.Equals(from, to)) return value;
+        Compiler.CheckBoxing(from, to, site);
+        if (from.IsReferenceType && to.IsReferenceType)
         {
-            var value = Value(op.Operand);
-            if (op.Conversion.IsImplicit) return value;
-            var temp = Temp("i32");
-            var reference = Get(temp);
-            string match = $"(call {module.Runtime("ss_is")} {reference} {module.TypeId(target)})";
-            string cast = op.IsTryCast
-                ? $"(select {reference} {I32(0)} {match})"
-                : $"(if {reference} (then (if (i32.eqz {match}) (then unreachable)))) {reference}";
-            return Block("i32", $"(local.set {temp} {value}) {cast}");
+            var implicitCast = bound?.Conversion.IsImplicit ?? compiler.Compilation.ClassifyConversion(from, to).IsImplicit;
+            return implicitCast ? value : ReferenceCast((INamedTypeSymbol)to, value, bound?.IsTryCast == true);
         }
-        return ConvertValue(Scalar(Closed(op.Operand.Type)), Scalar(Closed(op.Type!)), Value(op.Operand), op.IsChecked, op.Syntax);
+        return ConvertValue(Scalar(from), Scalar(to), value, check, site);
+    }
+
+    string ReferenceCast(INamedTypeSymbol target, string value, bool tryCast)
+    {
+        var temp = Temp("i32");
+        var reference = Get(temp);
+        string match = $"(call {module.Runtime("ss_is")} {reference} {module.TypeId(target)})";
+        string cast = tryCast
+            ? $"(select {reference} {I32(0)} {match})"
+            : $"(if {reference} (then (if (i32.eqz {match}) (then unreachable)))) {reference}";
+        return Block("i32", $"(local.set {temp} {value}) {cast}");
     }
 
     string Coalesce(string left, string right)
     {
         var temp = Temp("i32");
         return $"(if (result i32) (local.tee {temp} {left}) (then {Get(temp)}) (else {right}))";
+    }
+
+    string Coalesce(ICoalesceOperation op, ITypeSymbol type, Slot? destination)
+    {
+        if (op.Value.Type == null) return Value(op.WhenNull, destination);
+        var source = Closed(op.Value.Type);
+        if (op.ValueConversion.MethodSymbol == null)
+        {
+            Compiler.CheckBoxing(source, type, op.Syntax);
+            return source.IsValueType ? Value(op.Value, destination) : Coalesce(Value(op.Value), Value(op.WhenNull));
+        }
+        var left = Value(op.Value);
+        // An unconstrained T can specialize to a value type. Even zero must go through the conversion.
+        var temp = source.IsValueType ? null : Temp("i32");
+        var result = Converted(op.ValueConversion, source, type, temp == null ? left : Get(temp), false, op.Syntax);
+        if (temp != null)
+            result = $"(if (result {Representation(type)}) (local.tee {temp} {left}) (then {result}) (else {Value(op.WhenNull)}))";
+        return destination is { } slot ? Store(slot, result) : result;
     }
 
     string EvaluateBinary(IBinaryOperation op)

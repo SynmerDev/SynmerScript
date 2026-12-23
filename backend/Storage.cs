@@ -29,16 +29,36 @@ partial class FunctionEmitter
         return new(type, Add(Get("$frame"), start));
     }
 
-    string Declare(ILocalSymbol variable, SyntaxNode site, string? initialValue)
+    void DeclareLocals(List<ScriptLocal> declarations)
     {
-        var type = Closed(variable.Type);
-        compiler.RequireType(type, site, allowView: true);
-        if (variable.RefKind != RefKind.None) throw Error(site, "Ref locals are unsupported.");
-        if (variable.IsConst) return "";
-        var slot = Scalar(type) != None && !addressTaken.Contains(variable)
-            ? new(type, Temp(Representation(type)), Local: true) : Allocate(type, temporary: false);
-        variables.Add(variable, slot);
-        return initialValue == null ? "" : Store(slot, initialValue);
+        foreach (var (variable, type, site) in declarations)
+        {
+            compiler.RequireType(type, site, allowView: true);
+            if (variable.RefKind != RefKind.None) throw Error(site, "Ref locals are unsupported.");
+            var slot = Scalar(type) != None && !compiler.NeedsAddress(variable)
+                ? new(type, Temp(Representation(type)), Local: true) : Allocate(type, temporary: false);
+            variables.Add(variable, slot);
+        }
+    }
+
+    string WriteLocal(ILocalSymbol local, IOperation value, bool initializing)
+    {
+        var slot = variables[local];
+        if (Aggregate(slot.Type) && Independent()) return Value(value, slot);
+        return Store(slot, Value(value));
+
+        bool Independent()
+        {
+            // An existing value must keep its roots until the RHS finishes. Views
+            // can also alias its inline storage without naming the local.
+            if (!initializing && RootOffsets(slot.Type).Count != 0) return false;
+            foreach (var op in value.DescendantsAndSelf())
+            {
+                if (op is ILocalReferenceOperation r && SymbolEqualityComparer.Default.Equals(r.Local, local)) return false;
+                if (!initializing && compiler.IsView(op.Type)) return false;
+            }
+            return true;
+        }
     }
 
     string Store(Slot target, string value)
@@ -142,22 +162,22 @@ partial class FunctionEmitter
         return new(type, location);
     }
 
-    string View(IConversionOperation conversion)
+    string View(IConversionOperation conversion, Slot? destination)
     {
         var input = conversion.Operand;
-        if (compiler.IsView(input.Type)) return Value(input);
+        if (compiler.IsView(input.Type)) return Value(input, destination);
         if (Closed(input.Type!) is not INamedTypeSymbol named || !compiler.Layouts.Types.TryGetValue(named, out var layout)
             || layout.Length == 0 || !IsLocation(input))
             throw Error(input.Syntax, "Views require inline array storage or another view.");
-        var slot = Allocate(Closed(conversion.Type!));
+        var slot = destination ?? Allocate(Closed(conversion.Type!));
         var owner = Temp("i32");
-        return Block("i32", $"""
+        var setup = $"""
             (local.set {owner} (i32.const 0))
             (i32.store {slot.Place} {Location(input, owner).Place})
             (i32.store offset=4 {slot.Place} {I32(layout.Length)})
             (i32.store offset=8 {slot.Place} {Get(owner)})
-            {slot.Place}
-            """);
+            """;
+        return destination == null ? Block("i32", $"{setup} {slot.Place}") : setup;
     }
 
     string Assign(IOperation op, IOperation target, IOperation? rhs)
@@ -184,14 +204,28 @@ partial class FunctionEmitter
         if (op is IIncrementOrDecrementOperation inc)
         {
             postfix = inc.IsPostfix;
-            if (postfix) setup += $" (local.set {result} {Read(slot)})";
-            write = Increment(inc, postfix ? Get(result) : Read(slot));
+            var input = slot;
+            if (postfix)
+            {
+                var old = Read(slot);
+                if (slot.Type.IsReferenceType) old = Protect(slot.Type, old);
+                setup += $" (local.set {result} {old})";
+                // Postfix operators borrow or copy the saved value, never the writeback location.
+                input = Aggregate(slot.Type) ? new(slot.Type, Get(result)) : new(slot.Type, result, Local: true);
+            }
+            write = Increment(inc, input);
         }
         else if (op is ICompoundAssignmentOperation compound)
-            write = Compound(compound, Read(slot), Value(rhs!));
+            write = compound.OperatorMethod != null || compound.InConversion.IsUserDefined || compound.OutConversion.IsUserDefined
+                ? CompoundOperator(compound, slot) : Compound(compound, Read(slot), Value(rhs!));
         else
             write = Value(rhs!);
-        if (!postfix) write = $"(local.tee {result} {write})";
+        if (!postfix)
+        {
+            if (setter.Length != 0 && slot.Type.IsReferenceType && op is ICompoundAssignmentOperation or IIncrementOrDecrementOperation)
+                write = Protect(slot.Type, write);
+            write = $"(local.tee {result} {write})";
+        }
         var assign = $"{Store(slot, write)} {setter} {Get(result)}";
         if (op is ICoalesceAssignmentOperation)
             assign = Coalesce(Read(slot), Block(wasm, assign));

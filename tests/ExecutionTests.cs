@@ -2,6 +2,101 @@ namespace SynmerScript.Tests;
 
 public class ExecutionTests : Scripts
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ForwardStructResults(bool optimize)
+    {
+        string[] options = optimize ? ["--wat"] : ["--wat", "--no-opt"];
+        var library = Build("Values", """
+            public struct Pair {
+                public int X, Y;
+                public Pair() { X = 1; Y = 2; }
+                public Pair(int x) { X = x; Y = x + 1; }
+                public static implicit operator Pair(int x) => new(x);
+                public static Pair operator -(in Pair p) => new(-p.X);
+            }
+            public interface IFactory { Pair Item { get; } }
+            public class Factory : IFactory {
+                static T Make<T>() where T : new() => new T();
+                public Pair Item => Make<Pair>();
+                public virtual Pair Get(int n) => n == 0 ? default(Pair) : n;
+            }
+            """, [], ["--library", .. options]);
+        var app = Build("Client", """
+            public class Client {
+                static Pair Choose(Factory f, int n) => n switch {
+                    0 => ((IFactory)f).Item,
+                    1 => f.Get(4) with { Y = 6 },
+                    _ => f.Get(0)
+                };
+                public static int Run(int n) {
+                    Pair a = Choose(new Factory(), n);
+                    Pair b;
+                    b = -a;
+                    return a.X * 100 + a.Y * 10 + b.Y;
+                }
+            }
+            """, ["Client.Run=run"], ["--reference", FilePath("Values.ref.dll"), .. options]);
+        Assert.DoesNotContain("memory.copy", File.ReadAllText(FilePath("Values.wat")));
+        Assert.DoesNotContain("memory.copy", File.ReadAllText(FilePath("Client.wat")));
+        using var vm = new Runtime(app, [library]);
+        Assert.Equal(120, vm.Call("run", 0));
+        Assert.Equal(457, vm.Call("run", 1));
+        Assert.Equal(1, vm.Call("run", 2));
+    }
+
+    [Fact]
+    public void StructDestinationCannotOverwriteInputs()
+    {
+        var wasm = Build("Aliases", """
+            using System;
+            using System.Runtime.CompilerServices;
+            [InlineArray(2)] struct Row { int first; }
+            struct Grid {
+                public Row Data;
+                public Grid(Span<int> view) {
+                    Data = default;
+                    Data[0] = view[1];
+                    Data[1] = view[0];
+                }
+            }
+            struct Pair {
+                public int X, Y;
+                public Pair Swap() => new() { X = Y, Y = X };
+            }
+            public class Test {
+                static Pair Flip(in Pair p) => new() { X = p.Y, Y = p.X };
+                static Pair shared;
+                static Pair Snapshot() => new() { X = shared.Y, Y = shared.X };
+                static Grid Read(Span<int> view) => new(view);
+                static void Change(Pair p) => p.X = 99;
+                public static int Run() {
+                    Pair p = new() { X = 2, Y = 3 };
+                    p = Flip(in p);
+                    if (p.X != 3 || p.Y != 2) return -1;
+                    p = p.Swap();
+                    if (p.X != 2 || p.Y != 3) return -2;
+                    p = new Pair { X = p.Y, Y = p.X };
+                    Change(shared = p);
+                    shared = Snapshot();
+                    return shared.X * 10 + shared.Y;
+                }
+                public static int Alias() {
+                    Grid g = default;
+                    g.Data[0] = 4;
+                    g.Data[1] = 5;
+                    Span<int> view = g.Data;
+                    g = Read(view);
+                    return g.Data[0] * 10 + g.Data[1];
+                }
+            }
+            """, ["Test.Run=run", "Test.Alias=alias"]);
+        using var vm = new Runtime(wasm);
+        Assert.Equal(23, vm.Call("run"));
+        Assert.Equal(54, vm.Call("alias"));
+    }
+
     const string Calls = """
         public struct Count {
             public int X;

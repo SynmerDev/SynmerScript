@@ -76,7 +76,12 @@ public class FrontendTests : Scripts
     [InlineData("FE-303", "sealed class A {} class B : A {}", "CS0509")]
     [InlineData("FE-318", "interface I { int Read(); } class C : I {}", "CS0535")]
     [InlineData("FE-318", "interface I { int Read() => 1; }", "public abstract instance")]
-    [InlineData("FE-318", "interface I { static abstract int Read(); }", "public abstract instance")]
+    [InlineData("FE-318", "interface I { static abstract int Read(); }", null)]
+    [InlineData("FE-318", "interface I { static virtual int Read() => 0; }", "public abstract")]
+    [InlineData("FE-318", "interface I { static abstract int Read(); } struct S : I {}", "CS0535")]
+    [InlineData("FE-318", "interface I { int Read(); } interface J : I { static abstract int N {get;} } struct S : J { public int Read()=>1; public static int N=>2; }", "boxing")]
+    [InlineData("FE-318", "interface I { static abstract int N {get;} } struct S : I { public static int N=>1; I Box()=>this; }", "boxing")]
+    [InlineData("FE-318", "interface I { static abstract int N {get;} } struct S : I { public static int N=>1; bool Box()=>this is I i; }", "boxing")]
     [InlineData("FE-318", "interface I { int X { get => 1; } }", "public abstract instance")]
     [InlineData("FE-318", "interface I { int X { get; init; } }", null)]
     [InlineData("FE-318", "interface I {} struct S : I {}", "boxing")]
@@ -105,7 +110,10 @@ public class FrontendTests : Scripts
     [InlineData("FE-315", "class C { int P { init {} } void F() => P = 1; }", "CS8852")]
     [InlineData("FE-316", "class C { int this[int i] => i; }", null)]
     [InlineData("FE-316", "class C { int x; ref int this[int i] => ref x; }", "method declaration")]
-    [InlineData("FE-316", "struct S { public static S operator +(S x, S y) => x; }", "OperatorDeclaration")]
+    [InlineData("FE-316", "struct S { public static S operator +(S x, S y) => x; }", null)]
+    [InlineData("FE-316", "struct S { public static bool operator ==(S x, S y) => true; }", "CS0216")]
+    [InlineData("FE-316", "struct S { public static explicit operator int(S x) => 1; int F() => this; }", "CS0266")]
+    [InlineData("FE-316", "struct S { public static implicit operator int(S x) => 1; static int n = default(S); }", "constant initializer")]
     [InlineData("FE-317", "class C { ~C() {} }", "DestructorDeclaration")]
     [InlineData("FE-404", "class C { void F(ref C c) {} }", "ref/in/out")]
     [InlineData("FE-405", "class C { void F(scoped ref System.Span<int> s) {} }", "script type")]
@@ -179,7 +187,7 @@ public class FrontendTests : Scripts
     [Fact]
     public void LayoutAcceptsExactlySixteenMiB()
     {
-        string wasm = Build("Limit", Huge + "public class C { public Buffer Data; void F() { Buffer b; } }", [], "--wat");
+        string wasm = Build("Limit", Huge + "public class C { public Buffer Data; void F() { Buffer b = default; } }", [], "--wat");
         var types = Manifest(wasm).GetProperty("types");
         Assert.Equal(2, types.GetArrayLength());
         Assert.All(types.EnumerateArray(), t => Assert.Equal(1 << 24, t.GetProperty("layout").GetProperty("size").GetInt32()));
@@ -190,7 +198,7 @@ public class FrontendTests : Scripts
     [InlineData("[System.Runtime.CompilerServices.InlineArray(16777217)] struct A { byte b; }", "Inline array")]
     [InlineData("class C { Buffer a; byte b; }", "Field storage")]
     [InlineData("class C { static Buffer a; static byte b; }", "Field storage")]
-    [InlineData("class C { void F() { Buffer a = default; } }", "Method frame")]
+    [InlineData("class C { void F() { Buffer a = default; Buffer b = a; } }", "Method frame")]
     public void StorageLimits(string extra, string region)
     {
         var result = Compile(Source("Limit", Huge + extra));

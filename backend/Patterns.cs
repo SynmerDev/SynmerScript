@@ -58,23 +58,30 @@ partial class FunctionEmitter
 
     string MatchType(ITypeSymbol input, string key, ITypeSymbol? target, SyntaxNode site, ILocalSymbol? local = null)
     {
-        // A var pattern binds the input even when it is null.
-        var match = I32(1);
-        if (target != null)
+        if (target == null && local == null) return I32(1);
+
+        // After "and", a var local can have a narrower type than the captured input.
+        Slot? variable = local == null ? null : variables[local];
+        var type = variable?.Type ?? Closed(target!);
+        // A static contract may have only reference metadata, with no Wasm type ID.
+        if (input.IsValueType && type.TypeKind == TypeKind.Interface && compiler.IsScriptSymbol(type))
         {
-            var type = Closed(target);
-            compiler.RequireType(type, site);
-            if (input.IsReferenceType && type.IsReferenceType)
-                match = $"(call {module.Runtime("ss_is")} {key} {module.TypeId((INamedTypeSymbol)type)})";
-            else if (!SymbolEqualityComparer.Default.Equals(input, type))
-            {
-                // An unreachable arm still references its local, possibly with a different Wasm type.
-                if (local != null) Declare(local, site, null);
-                return I32(0);
-            }
+            bool implements = input.AllInterfaces.Contains(type, SymbolEqualityComparer.Default);
+            if (implements && variable != null) throw Error(site, "Struct boxing is unsupported.");
+            return I32(implements ? 1 : 0);
         }
-        if (local == null) return match;
-        var bind = Declare(local, site, key);
+        if (variable == null) compiler.RequireType(type, site);
+        var match = I32(1);
+        if (input.IsReferenceType && type.IsReferenceType)
+        {
+            // A var pattern also binds a null reference.
+            if (target != null)
+                match = $"(call {module.Runtime("ss_is")} {key} {module.TypeId((INamedTypeSymbol)type)})";
+        }
+        else if (!SymbolEqualityComparer.Default.Equals(input, type)) return I32(0);
+
+        if (variable is not { } slot) return match;
+        var bind = Store(slot, key);
         return $"(if (result i32) {match} (then {bind} {I32(1)}) (else {I32(0)}))";
     }
 
@@ -92,23 +99,24 @@ partial class FunctionEmitter
         return Operation(comparison, type, key, Constant(type, value), false, constant.Syntax);
     }
 
-    string SwitchExpression(ISwitchExpressionOperation selection)
+    string SwitchExpression(ISwitchExpressionOperation selection, Slot? destination)
     {
         var input = Closed(selection.Value.Type!);
         var key = Temp(Representation(input));
         var wasm = Representation(Closed(selection.Type!));
-        var result = Temp(wasm);
+        var result = destination == null ? Temp(wasm) : "";
         var exit = "$match" + locals.Count;
         var code = new StringBuilder($"(block {exit} (local.set {key} {Value(selection.Value)})");
         foreach (var arm in selection.Arms)
         {
             var test = Match(input, Get(key), arm.Pattern, arm.Guard);
-            var value = Value(arm.Value);
+            var value = Value(arm.Value, destination);
+            var write = destination == null ? $"(local.set {result} {value})" : value;
             var cleanup = ClearLocals(arm.Locals);
-            code.AppendLine($"(if {test} (then (local.set {result} {value}) {cleanup} (br {exit}))) {cleanup}");
+            code.AppendLine($"(if {test} (then {write} {cleanup} (br {exit}))) {cleanup}");
         }
         // Non-exhaustive C# switch expressions fail when none of the arms match.
-        code.Append($"unreachable) {Get(result)}");
-        return Block(wasm, code.ToString());
+        code.Append("unreachable)");
+        return destination == null ? Block(wasm, $"{code} {Get(result)}") : code.ToString();
     }
 }

@@ -51,7 +51,8 @@ internal sealed partial class WasmModule
         data.Write(compiler.Layouts.InitialData);
     }
 
-    public static bool Virtual(IMethodSymbol method) => method.IsVirtual || method.IsOverride || method.IsAbstract;
+    public static bool Virtual(IMethodSymbol method) =>
+        !method.IsStatic && (method.IsVirtual || method.IsOverride || method.IsAbstract);
 
     string ExportFunction(string id)
     {
@@ -84,7 +85,7 @@ internal sealed partial class WasmModule
                     ? VirtualEntry(overridden, Compiler.Site(method)).Slot : count++;
                 var entry = new VirtualMethod(Compiler.MethodKey(method), slot,
                     FunctionEmitter.Signature(method, names: false),
-                    method.IsAbstract ? null : ExportFunction(Compiler.Methods[method]));
+                    method.IsAbstract ? null : ExportFunction(Compiler.Methods[method].Id));
                 virtuals.Add(method, entry);
                 methods.Add(entry);
             }
@@ -123,6 +124,7 @@ internal sealed partial class WasmModule
             var targets = new InterfaceTarget?[definition.InterfaceMethods!.Length];
             foreach (var member in contract.GetMembers().OfType<IMethodSymbol>())
             {
+                if (member.IsStatic) continue;
                 if (type.FindImplementationForInterfaceMember(member) is not IMethodSymbol implementation)
                     throw Compiler.Error(site, $"Missing implementation for '{member}'.");
                 // An inherited explicit implementation is private. Reuse its binding in the base map.
@@ -179,7 +181,7 @@ internal sealed partial class WasmModule
 
     public string MethodName(IMethodSymbol target, SyntaxNode site)
     {
-        if (Compiler.Methods.TryGetValue(target, out var local)) return local;
+        if (Compiler.Methods.TryGetValue(target, out var local)) return local.Id;
         if (imports.TryGetValue(target, out var import)) return import.Id;
         var reference = Compiler.ImportedMethods.GetValueOrDefault(target) ??
             Compiler.ImportedInstances.GetValueOrDefault(target.ContainingType).Owner ??
@@ -229,12 +231,12 @@ internal sealed partial class WasmModule
     public string Emit(List<string> exports)
     {
         var functions = new StringBuilder();
-        foreach (var (method, id) in Compiler.Methods)
+        foreach (var (method, function) in Compiler.Methods)
         {
             if (method.IsAbstract) continue;
-            functions.AppendLine(new FunctionEmitter(this, method).Emit());
-            if (library && Compiler.VisibleToDerivedModule(method))
-                links.Add(Compiler.MethodKey(method), ExportFunction(id));
+            functions.AppendLine(new FunctionEmitter(this, method, function).Emit());
+            if (library && Compiler.Linkable(method))
+                links.Add(Compiler.MethodKey(method), ExportFunction(function.Id));
         }
         foreach (var (id, name) in functionExports)
             functions.AppendLine($"(export \"{name}\" (func {id}))");

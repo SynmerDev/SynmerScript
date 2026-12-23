@@ -1,6 +1,5 @@
 using System.Text;
 using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Operations;
 using static Microsoft.CodeAnalysis.SpecialType;
 
@@ -11,22 +10,22 @@ internal sealed partial class FunctionEmitter
     readonly WasmModule module;
     readonly Compiler compiler;
     readonly IMethodSymbol method;
-    readonly Substitution binding;
+    readonly ScriptMethod function;
+    Substitution binding => function.Binding;
     ITypeSymbol Closed(ITypeSymbol type) => binding.Type(type);
     readonly Dictionary<ISymbol, Slot> variables = new(SymbolEqualityComparer.Default);
-    readonly HashSet<ISymbol> addressTaken = new(SymbolEqualityComparer.Default);
     readonly List<string> locals = [];
     readonly List<int> roots = [];
     readonly List<int> temporaryRoots = [];
     int frameSize;
     string? initializerReceiver;
 
-    public FunctionEmitter(WasmModule module, IMethodSymbol method)
+    public FunctionEmitter(WasmModule module, IMethodSymbol method, ScriptMethod function)
     {
         this.module = module;
         this.compiler = module.Compiler;
         this.method = method;
-        binding = new(method.ContainingType, method);
+        this.function = function;
     }
 
     static Exception Error(SyntaxNode site, string message) => Compiler.Error(site, message);
@@ -73,30 +72,6 @@ internal sealed partial class FunctionEmitter
 
     public string Emit()
     {
-        IBlockOperation? body = null;
-        IInvocationOperation? initializer = null;
-        if (!method.IsImplicitlyDeclared)
-        {
-            var syntax = Compiler.Site(method);
-            var operation = compiler.Model(syntax).GetOperation(syntax);
-            if (operation is IConstructorBodyOperation
-                { Initializer: IExpressionStatementOperation { Operation: IInvocationOperation call } })
-                initializer = call;
-            body = operation switch
-            {
-                IMethodBodyBaseOperation definition => definition.BlockBody ?? definition.ExpressionBody!,
-                IBlockOperation expression => expression,
-                _ => throw Error(syntax, "Expected a method or accessor body.")
-            };
-            foreach (var argument in operation.Descendants().OfType<IArgumentOperation>())
-            {
-                if (argument.Parameter?.RefKind == RefKind.None) continue;
-                var value = argument.Value is IDeclarationExpressionOperation decl ? decl.Expression : argument.Value;
-                if (value is ILocalReferenceOperation local) addressTaken.Add(local.Local);
-                if (value is IParameterReferenceOperation param) addressTaken.Add(param.Parameter);
-            }
-        }
-
         var code = new StringBuilder();
         bool aggregateResult = Aggregate(method.ReturnType);
         foreach (var p in method.Parameters)
@@ -105,7 +80,7 @@ internal sealed partial class FunctionEmitter
             var name = "$p" + p.Ordinal;
             bool address = p.RefKind != RefKind.None || Aggregate(p.Type);
             if (address) variables.Add(parameter, new(p.Type, Get(name)));
-            else if (p.Type.IsReferenceType || addressTaken.Contains(parameter))
+            else if (p.Type.IsReferenceType || compiler.NeedsAddress(parameter))
             {
                 var slot = Allocate(p.Type, temporary: false);
                 variables.Add(parameter, slot);
@@ -119,9 +94,11 @@ internal sealed partial class FunctionEmitter
             locals.Add($"(local $result {wasm})");
         }
 
+        if (function.FieldInitializers is { } initializers) DeclareLocals(initializers.Locals);
+        DeclareLocals(function.Locals);
         if (method.MethodKind == MethodKind.Constructor)
-            EmitConstructor(code, initializer);
-        if (body != null) code.AppendLine(Statement(body));
+            EmitConstructor(code);
+        if (function.Body != null) code.AppendLine(Statement(function.Body));
         if (!method.ReturnsVoid) code.AppendLine("(unreachable)");
 
         string push = "", pop = "";
@@ -132,61 +109,39 @@ internal sealed partial class FunctionEmitter
             pop = $"(call {module.Runtime("ss_pop")} (local.get $frame))";
         }
         string result = aggregateResult || method.ReturnsVoid ? "" : Get("$result");
-        return $"(func {compiler.Methods[method]} {Signature(method)}\n{string.Join(' ', locals)}\n{push}\n(block $exit\n{code})\n{pop} {result})";
+        return $"(func {function.Id} {Signature(method)}\n{string.Join(' ', locals)}\n{push}\n(block $exit\n{code})\n{pop} {result})";
     }
 
-    void EmitConstructor(StringBuilder code, IInvocationOperation? initializer)
+    void EmitConstructor(StringBuilder code)
     {
-        var type = method.ContainingType;
-        // A call to the implicit struct constructor only zeroes storage, already done by Create.
-        if (type.IsValueType && initializer?.TargetMethod.IsImplicitlyDeclared == true) initializer = null;
-        var target = initializer == null ? null : binding.Method(initializer.TargetMethod);
-        if (!SymbolEqualityComparer.Default.Equals(target?.ContainingType, type))
-            EmitInitializers(code);
-        if (initializer != null)
+        var target = function.Constructor;
+        if (function.FieldInitializers is { } initializers)
         {
-            if (target!.ContainingType.SpecialType == System_Object) return;
-            var args = Arguments(initializer.Arguments, code);
-            code.AppendLine(Finish(module.Call(target, initializer.Syntax, $"{Get("$this")} {string.Join(' ', args)}")));
-        }
-        else if (Compiler.BaseClass(type) is { } parent)
-        {
-            // A synthesized constructor has no syntax operation. Roslyn has already checked base().
-            target = parent.InstanceConstructors
-                .Where(c => c.Parameters.All(p => p.IsOptional) && compiler.Model(Compiler.Site(type)).Compilation.IsSymbolAccessibleWithin(c, type))
-                .MinBy(c => c.Parameters.Length)!;
-            var args = target.Parameters.Select(p =>
+            foreach (var (field, init) in initializers.Fields)
             {
-                var value = p.ExplicitDefaultValue == null ? Default(p.Type) : Constant(Scalar(p.Type), p.ExplicitDefaultValue);
-                return p.RefKind is RefKind.In or RefKind.RefReadOnlyParameter ? TemporaryAddress(p.Type, value) : value;
-            });
-            code.AppendLine(Finish(module.Call(target, Compiler.Site(type), $"{Get("$this")} {string.Join(' ', args)}")));
+                var location = new Slot(field.Type, Add(Get("$this"), compiler.Layouts.Offsets[field]));
+                code.AppendLine(Finish(Store(location, Value(init.Value))));
+                code.Append(ClearLocals(init.Locals));
+            }
         }
-    }
+        if (target == null) return;
 
-    void EmitInitializers(StringBuilder code)
-    {
-        var type = (TypeDeclarationSyntax)Compiler.Site(method.ContainingType);
-        var model = compiler.Model(type);
-        foreach (var declaration in type.Members.OfType<FieldDeclarationSyntax>())
-        foreach (var variable in declaration.Declaration.Variables)
+        var initializer = function.Initializer;
+        var args = initializer != null ? Arguments(initializer.Arguments, code) : target.Parameters.Select(p =>
         {
-            if (variable.Initializer is not { } initializer) continue;
-            var field = binding.Member((IFieldSymbol)model.GetDeclaredSymbol(variable)!);
-            if (field.IsStatic) continue;
-            var value = ((IFieldInitializerOperation)model.GetOperation(initializer)!).Value;
-            var location = new Slot(field.Type, Add(Get("$this"), compiler.Layouts.Offsets[field]));
-            code.AppendLine(Finish(Store(location, Value(value))));
-        }
+            var value = p.ExplicitDefaultValue == null ? Default(p.Type) : Constant(Scalar(p.Type), p.ExplicitDefaultValue);
+            return p.RefKind is RefKind.In or RefKind.RefReadOnlyParameter ? TemporaryAddress(p.Type, value) : value;
+        });
+        var site = initializer?.Syntax ?? Compiler.Site(method);
+        code.AppendLine(Finish(module.Call(target, site, $"{Get("$this")} {string.Join(' ', args)}")));
     }
 
     string Return(IOperation? value)
     {
         if (value == null) return "(br $exit)";
-        var result = Value(value);
         var save = Aggregate(method.ReturnType)
-            ? Store(new(method.ReturnType, Get("$dest")), result)
-            : $"(local.set $result {result})";
+            ? Value(value, new(method.ReturnType, Get("$dest")))
+            : $"(local.set $result {Value(value)})";
         temporaryRoots.Clear();
         return $"{save} (br $exit)";
     }

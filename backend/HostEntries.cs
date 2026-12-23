@@ -9,7 +9,7 @@ internal sealed partial class WasmModule
     {
         if (exports.Count == 0) return "";
         var lookup = Compiler.Methods.Keys.Where(m => m.DeclaredAccessibility == Accessibility.Public &&
-                (m.MethodKind == MethodKind.Ordinary ||
+                (m.MethodKind == MethodKind.Ordinary && !(m.IsStatic && m.IsAbstract) ||
                  m.MethodKind == MethodKind.Constructor && !m.ContainingType.IsAbstract))
             .ToLookup(m => $"{m.ContainingType}.{(m.MethodKind == MethodKind.Constructor ? "new" : m.Name)}" +
                 (m.IsGenericMethod ? $"<{string.Join(",", m.TypeArguments)}>" : ""));

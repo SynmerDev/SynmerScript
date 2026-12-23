@@ -26,10 +26,16 @@ internal sealed partial class FunctionEmitter
                 return Statements(declaration.Declarators);
             case IVariableDeclaratorOperation variable:
                 if (variable.Symbol.IsConst)
+                {
                     Constants.Check(compiler, variable.Initializer!.Value, binding);
-                var initial = variable.Symbol.IsConst || variable.Initializer == null
-                    ? null : Value(variable.Initializer.Value);
-                return Finish(Declare(variable.Symbol, variable.Syntax, initial));
+                    compiler.RequireType(Closed(variable.Symbol.Type), variable.Syntax);
+                    return "";
+                }
+                return variable.Initializer == null ? ""
+                    : Finish(WriteLocal(variable.Symbol, variable.Initializer.Value, initializing: true));
+            case IExpressionStatementOperation { Operation: ISimpleAssignmentOperation
+                { IsRef: false, Target: ILocalReferenceOperation local } assign }:
+                return Finish(WriteLocal(local.Local, assign.Value, initializing: false));
             case IExpressionStatementOperation expression:
                 var value = Value(expression.Operation);
                 return Finish(expression.Operation.Type?.SpecialType == SpecialType.System_Void
@@ -66,8 +72,9 @@ internal sealed partial class FunctionEmitter
         var code = new StringBuilder();
         foreach (var local in locals)
         {
-            // A branch can precede a declaration in the same lexical scope.
-            if (!variables.TryGetValue(local, out var slot) || slot.Local) continue;
+            if (local.IsConst) continue;
+            var slot = variables[local];
+            if (slot.Local) continue;
             foreach (int offset in RootOffsets(slot.Type))
                 code.Append($" (i32.store offset={offset} {slot.Place} (i32.const 0))");
         }
@@ -122,11 +129,11 @@ internal sealed partial class FunctionEmitter
 
         var collection = Closed(loop.Collection.Type!);
         var source = Temp("i32");
-        ITypeSymbol element;
+        var (elementType, conversion) = compiler.Iteration(loop);
+        var element = Closed(elementType);
         string capture, data, length;
         if (compiler.IsView(collection))
         {
-            element = ((INamedTypeSymbol)collection).TypeArguments[0];
             capture = Value(loop.Collection);
             data = $"(i32.load {Get(source)})";
             length = $"(i32.load offset=4 {Get(source)})";
@@ -134,8 +141,6 @@ internal sealed partial class FunctionEmitter
         else if (collection is INamedTypeSymbol array && compiler.Layouts.Types.TryGetValue(array, out var layout)
             && layout.Length > 0)
         {
-            var info = compiler.Model(loop.Syntax).GetForEachStatementInfo((ForEachStatementSyntax)loop.Syntax);
-            element = Closed(info.ElementType!);
             capture = StorageAddress(loop.Collection);
             data = Get(source);
             length = I32(layout.Length);
@@ -149,15 +154,17 @@ internal sealed partial class FunctionEmitter
         string test = $"(i32.lt_u {Get(index)} {length})";
         string offset = $"(i32.mul {Get(index)} {I32(compiler.Layouts.SizeOf(element))})";
         string address = $"(i32.add {data} {offset})";
-        // Declare copies a struct directly from the source element into its iteration slot.
-        string value = Aggregate(element) ? address : ReadAddress(element, address);
-        if (!SymbolEqualityComparer.Default.Equals(Closed(variable.Symbol.Type), element))
+        var slot = variables[variable.Symbol];
+        string value;
+        if (conversion.IsIdentity)
+            value = Aggregate(element) ? address : ReadAddress(element, address);
+        else
         {
             var context = loop.Syntax.Ancestors().OfType<CheckedStatementSyntax>().FirstOrDefault();
-            value = ConvertValue(Scalar(element), Scalar(Closed(variable.Symbol.Type)), value,
+            value = Converted(conversion, new(element, address), slot.Type,
                 context?.IsKind(SyntaxKind.CheckedStatement) == true, variable.Syntax);
         }
-        string item = Finish(Declare(variable.Symbol, variable.Syntax, value));
+        string item = Finish(Store(slot, value));
         string step = $"(local.set {index} {Add(Get(index), 1)})";
         return $"{snapshot}\n{Loop(loop, test, item: item, step: step)}{release}";
     }

@@ -12,7 +12,7 @@ internal sealed partial class Compiler
 {
     public CSharpCompilation Compilation { get; }
     public List<INamedTypeSymbol> Types { get; } = [];
-    public Dictionary<IMethodSymbol, string> Methods { get; } = new(SymbolEqualityComparer.Default);
+    public Dictionary<IMethodSymbol, ScriptMethod> Methods { get; } = new(SymbolEqualityComparer.Default);
     public Layouts Layouts { get; }
     public Dictionary<IAssemblySymbol, ScriptReference> References { get; } = new(SymbolEqualityComparer.Default);
     public INamedTypeSymbol? MathF { get; }
@@ -100,16 +100,23 @@ internal sealed partial class Compiler
                         if (symbol.IsRefLikeType || symbol.ContainingType?.IsGenericType == true ||
                             symbol.TypeParameters.Any(p => p.Variance != VarianceKind.None))
                             throw Error(type, "Unsupported ref structs, types nested in generic types or variance.");
+                        if (symbol.TypeKind == TypeKind.Interface)
+                        {
+                            foreach (var member in symbol.GetMembers())
+                                if (member is not INamedTypeSymbol &&
+                                    (!member.IsAbstract || member.DeclaredAccessibility != Accessibility.Public))
+                                    throw Error(Site(member), "Interfaces support only public abstract instance or static members.");
+                        }
                         if (symbol.IsValueType && !symbol.Interfaces.IsEmpty)
-                            throw Error(type, "Only classes can implement interfaces. Struct boxing is unsupported.");
+                            CheckStructInterfaces(symbol, type);
                         if (symbol.Arity != 0) HasGenerics = true;
                         else Types.Add(symbol);
                         break;
                     case MethodDeclarationSyntax { TypeParameterList: not null } declaration:
                         HasGenerics = true;
                         var generic = model.GetDeclaredSymbol(declaration)!;
-                        if (WasmModule.Virtual(generic) || !generic.ExplicitInterfaceImplementations.IsEmpty)
-                            throw Error(declaration, "Generic virtual and interface methods are unsupported.");
+                        if (WasmModule.Virtual(generic) || !generic.IsStatic && !generic.ExplicitInterfaceImplementations.IsEmpty)
+                            throw Error(declaration, "Generic virtual and instance interface methods are unsupported.");
                         CheckMethod(generic);
                         break;
                     case AttributeSyntax attr:
@@ -135,7 +142,8 @@ internal sealed partial class Compiler
                             throw Error(property, "Properties require explicit get or set bodies, including init accessors.");
                         break;
                     case MemberDeclarationSyntax member when member is not (BaseNamespaceDeclarationSyntax or
-                        FieldDeclarationSyntax or EnumMemberDeclarationSyntax or MethodDeclarationSyntax or ConstructorDeclarationSyntax):
+                        FieldDeclarationSyntax or EnumMemberDeclarationSyntax or MethodDeclarationSyntax or ConstructorDeclarationSyntax or
+                        OperatorDeclarationSyntax or ConversionOperatorDeclarationSyntax):
                     case LocalFunctionStatementSyntax or AnonymousFunctionExpressionSyntax:
                         throw Error(node, $"Unsupported declaration or expression '{node.Kind()}'.");
                     case PostfixUnaryExpressionSyntax post when post.IsKind(SyntaxKind.SuppressNullableWarningExpression):
@@ -148,14 +156,12 @@ internal sealed partial class Compiler
         foreach (var value in constants) Constants.Check(this, value);
         foreach (var type in Types)
         {
-            foreach (var contract in type.Interfaces)
-                if (!Layouts.Types.ContainsKey(contract))
-                    throw Error(Site(type), $"Unsupported interface '{contract}'.");
+            if (!type.IsValueType)
+                foreach (var contract in type.Interfaces)
+                    if (!Layouts.Types.ContainsKey(contract))
+                        throw Error(Site(type), $"Unsupported interface '{contract}'.");
             foreach (var member in type.GetMembers())
             {
-                if (type.TypeKind == TypeKind.Interface && member is not INamedTypeSymbol &&
-                    (member.IsStatic || !member.IsAbstract || member.DeclaredAccessibility != Accessibility.Public))
-                    throw Error(Site(member), "Interfaces support only public abstract instance methods and properties.");
                 if (member is IFieldSymbol { IsVolatile: true })
                     throw Error(Site(member), "Volatile fields are unsupported.");
                 if (member is IFieldSymbol { IsConst: true } constant)
@@ -164,7 +170,6 @@ internal sealed partial class Compiler
         }
         foreach (var method in Methods.Keys)
         {
-            CheckMethod(method);
             if (!method.ReturnsVoid) RequireType(method.ReturnType, Site(method));
             foreach (var p in method.Parameters)
             {
@@ -175,10 +180,28 @@ internal sealed partial class Compiler
         }
     }
 
+    void CheckStructInterfaces(INamedTypeSymbol type, SyntaxNode site)
+    {
+        // Structs can satisfy compile-time contracts without gaining an interface object representation.
+        bool hasStatic = false;
+        foreach (var contract in type.AllInterfaces)
+        {
+            if (!IsScriptSymbol(contract)) throw Error(site, $"Unsupported interface '{contract}'.");
+            foreach (var member in contract.GetMembers().OfType<IMethodSymbol>())
+            {
+                if (!member.IsStatic)
+                    throw Error(site, "Structs require static-only interfaces. Struct boxing is unsupported.");
+                hasStatic = true;
+            }
+        }
+        if (!hasStatic) throw Error(site, "Structs require a static interface member. Struct boxing is unsupported.");
+    }
+
     static void CheckMethod(IMethodSymbol method)
     {
         if (method.MethodKind is not (MethodKind.Ordinary or MethodKind.ExplicitInterfaceImplementation or
-            MethodKind.Constructor or MethodKind.PropertyGet or MethodKind.PropertySet) ||
+            MethodKind.Constructor or MethodKind.PropertyGet or MethodKind.PropertySet or
+            MethodKind.UserDefinedOperator or MethodKind.Conversion) ||
             method.IsAsync || method.IsExtern ||
             method.IsOverride && method.OverriddenMethod?.ContainingType.SpecialType != SpecialType.None ||
             method.IsVararg || method.RefKind != RefKind.None ||
@@ -195,9 +218,20 @@ internal sealed partial class Compiler
     public static bool VisibleToDerivedModule(ISymbol member) => member.DeclaredAccessibility is
         Accessibility.Public or Accessibility.Protected or Accessibility.ProtectedOrInternal;
 
+    public static bool Linkable(IMethodSymbol method) => VisibleToDerivedModule(method) ||
+        method.IsStatic && !method.OriginalDefinition.ExplicitInterfaceImplementations.IsEmpty;
+
     public bool IsView(ITypeSymbol? type) => type is INamedTypeSymbol named &&
         (SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, span) ||
          SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, readOnlySpan));
+
+    public static void CheckBoxing(ITypeSymbol from, ITypeSymbol to, SyntaxNode site)
+    {
+        if (from.IsValueType && to.IsReferenceType)
+            throw Error(site, "Struct boxing is unsupported.");
+        if (from.IsReferenceType && to.IsValueType)
+            throw Error(site, "Struct unboxing is unsupported.");
+    }
 
     public void RequireType(ITypeSymbol type, SyntaxNode site, bool allowView = false)
     {

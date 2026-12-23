@@ -8,16 +8,16 @@ namespace SynmerScript;
 
 partial class FunctionEmitter
 {
-    string Invoke(IInvocationOperation op)
+    string Invoke(IInvocationOperation op, string? destination)
     {
-        var target = binding.Method(op.TargetMethod);
+        var target = binding.Method(op.TargetMethod, op.ConstrainedToType);
         if (SymbolEqualityComparer.Default.Equals(target.ContainingType, compiler.MathF))
             return MathIntrinsic(op);
 
         var setup = new StringBuilder();
         var receiver = CaptureReceiver(target, op.Instance, setup);
         var args = Arguments(op.Arguments, setup);
-        return Call(target, op.Syntax, receiver, setup, args, op.IsVirtual);
+        return Call(target, op.Syntax, receiver, setup, args, op.IsVirtual, destination);
     }
 
     string CaptureReceiver(IMethodSymbol target, IOperation? receiver, StringBuilder setup)
@@ -33,36 +33,39 @@ partial class FunctionEmitter
             ? NonNull(Get(temp)) : Get(temp);
     }
 
-    string Call(IMethodSymbol target, SyntaxNode site, string receiver, StringBuilder setup, string[] args, bool dispatch)
+    string Call(IMethodSymbol target, SyntaxNode site, string receiver, StringBuilder setup, string[] args, bool dispatch,
+        string? destination = null)
     {
-        string dest = Aggregate(target.ReturnType) ? Allocate(target.ReturnType).Place : "";
+        string dest = destination ?? (Aggregate(target.ReturnType) ? Allocate(target.ReturnType).Place : "");
         setup.Append(module.Call(target, site, $"{receiver} {dest} {string.Join(' ', args)}", dispatch ? receiver : null));
-        return target.ReturnsVoid ? $"(block {setup})" : Block(Representation(target.ReturnType), $"{setup} {dest}");
+        if (target.ReturnsVoid || destination != null) return $"(block {setup})";
+        return Block(Representation(target.ReturnType), $"{setup} {dest}");
     }
 
     // An override can supply just one accessor. Roslyn binds the property and checks accessibility.
-    IMethodSymbol Accessor(IPropertySymbol property, bool setter)
+    IMethodSymbol Accessor(IPropertyReferenceOperation op, bool setter)
     {
+        var property = op.Property;
         while (true)
         {
             var method = setter ? property.SetMethod : property.GetMethod;
-            if (method != null) return binding.Method(method);
+            if (method != null) return binding.Method(method, op.ConstrainedToType);
             property = property.OverriddenProperty!;
         }
     }
 
-    string PropertyGet(IPropertyReferenceOperation op)
+    string PropertyGet(IPropertyReferenceOperation op, string? destination)
     {
-        var getter = Accessor(op.Property, setter: false);
+        var getter = Accessor(op, setter: false);
         var setup = new StringBuilder();
         var receiver = CaptureReceiver(getter, op.Instance, setup);
         var args = Arguments(op.Arguments, setup);
-        return Call(getter, op.Syntax, receiver, setup, args, op.Instance?.Syntax is not BaseExpressionSyntax);
+        return Call(getter, op.Syntax, receiver, setup, args, op.Instance?.Syntax is not BaseExpressionSyntax, destination);
     }
 
     string PropertySet(IPropertyReferenceOperation property, IOperation op, IOperation? rhs)
     {
-        var setter = Accessor(property.Property, setter: true);
+        var setter = Accessor(property, setter: true);
         bool dispatch = property.Instance?.Syntax is not BaseExpressionSyntax;
         var setup = new StringBuilder();
         var receiver = CaptureReceiver(setter, property.Instance, setup);
@@ -72,7 +75,7 @@ partial class FunctionEmitter
         var slot = new Slot(type, value, Local: true);
         if (op is not ISimpleAssignmentOperation)
         {
-            var getter = Accessor(property.Property, setter: false);
+            var getter = Accessor(property, setter: false);
             // The getter can modify its by-value index parameters. Preserve the originals for the setter.
             var inputs = args;
             foreach (var p in getter.Parameters)
@@ -127,7 +130,7 @@ partial class FunctionEmitter
         {
             var parameter = arg.Parameter!;
             bool byRef = parameter.RefKind != RefKind.None;
-            var value = byRef ? ArgumentAddress(arg.Value) : Value(arg.Value);
+            var value = Argument(parameter, arg.Value);
             var temp = Temp(byRef ? "i32" : Representation(Closed(parameter.Type)));
             setup.AppendLine($"(local.set {temp} {value})");
             args[parameter.Ordinal] = Get(temp);
@@ -135,14 +138,10 @@ partial class FunctionEmitter
         return args;
     }
 
-    string ArgumentAddress(IOperation value)
+    string Argument(IParameterSymbol parameter, IOperation value)
     {
-        if (value is IDeclarationExpressionOperation declaration)
-        {
-            value = declaration.Expression;
-            if (value is ILocalReferenceOperation local)
-                Declare(local.Local, value.Syntax, null);
-        }
+        if (parameter.RefKind == RefKind.None) return Value(value);
+        if (value is IDeclarationExpressionOperation declaration) value = declaration.Expression;
         if (value is IDiscardOperation) return Allocate(Closed(value.Type!)).Place;
         if (IsLocation(value) && !value.ConstantValue.HasValue)
             return Location(value).Place;
@@ -157,7 +156,7 @@ partial class FunctionEmitter
         return Block("i32", $"{Store(slot, value)} {slot.Place}");
     }
 
-    string Create(IOperation op, IObjectOrCollectionInitializerOperation? initializer)
+    string Create(IOperation op, IObjectOrCollectionInitializerOperation? initializer, string? destination)
     {
         var type = (INamedTypeSymbol)Closed(op.Type!);
         if (Scalar(type) != None) return Default(type);
@@ -165,12 +164,19 @@ partial class FunctionEmitter
         var setup = new StringBuilder();
         var creation = op as IObjectCreationOperation;
         var args = creation == null ? [] : Arguments(creation.Arguments, setup);
-        var temp = Temp("i32");
-        var receiver = Get(temp);
-        var storage = type.IsReferenceType
-            ? Protect(type, $"(call {module.Runtime("ss_alloc")} {module.TypeId(type)})")
-            : Default(type);
-        setup.AppendLine($"(local.set {temp} {storage})");
+        string receiver;
+        if (type.IsReferenceType)
+        {
+            var temp = Temp("i32");
+            var storage = Protect(type, $"(call {module.Runtime("ss_alloc")} {module.TypeId(type)})");
+            setup.AppendLine($"(local.set {temp} {storage})");
+            receiver = Get(temp);
+        }
+        else
+        {
+            receiver = destination ?? Allocate(type).Place;
+            setup.AppendLine(Zero(type, receiver));
+        }
         // new T() acquires a concrete constructor only after substitution.
         var target = creation == null ? type.InstanceConstructors.Single(c => c.Parameters.Length == 0)
             : binding.Method(creation.Constructor!);
@@ -181,19 +187,18 @@ partial class FunctionEmitter
         }
 
         if (initializer != null) Initialize(setup, receiver, initializer);
-        return Block("i32", $"{setup} {receiver}");
+        return destination == null ? Block("i32", $"{setup} {receiver}") : setup.ToString();
     }
 
-    string With(IWithOperation op)
+    string With(IWithOperation op, string? destination)
     {
         var type = Closed(op.Type!);
         if (!Aggregate(type) || compiler.IsView(type))
             throw Error(op.Syntax, "With expressions require a script struct.");
-        // Value produces an independent struct copy before any initializer is evaluated.
-        var temp = Temp("i32");
-        var setup = new StringBuilder($"(local.set {temp} {Value(op.Operand)})");
-        Initialize(setup, Get(temp), op.Initializer);
-        return Block("i32", $"{setup} {Get(temp)}");
+        var receiver = destination ?? Allocate(type).Place;
+        var setup = new StringBuilder(Value(op.Operand, new(type, receiver)));
+        Initialize(setup, receiver, op.Initializer);
+        return destination == null ? Block("i32", $"{setup} {receiver}") : setup.ToString();
     }
 
     void Initialize(StringBuilder setup, string receiver, IObjectOrCollectionInitializerOperation initializer)
