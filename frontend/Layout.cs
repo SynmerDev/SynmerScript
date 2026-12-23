@@ -1,7 +1,5 @@
 using System.Buffers.Binary;
 using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Operations;
 using static SynmerScript.Compiler;
 
@@ -26,7 +24,8 @@ internal sealed class Layouts
 
     public Dictionary<INamedTypeSymbol, TypeLayout> Types { get; } = new(SymbolEqualityComparer.Default);
     public Dictionary<INamedTypeSymbol, TypeDefinition> ImportedTypes { get; } = new(SymbolEqualityComparer.Default);
-    public Dictionary<IFieldSymbol, int> Offsets { get; } = new(SymbolEqualityComparer.Default);
+    // Key storage by the source member that can name it, including auto-properties.
+    public Dictionary<ISymbol, int> Offsets { get; } = new(SymbolEqualityComparer.Default);
     public Dictionary<INamedTypeSymbol, GenericStorage> GenericStatics { get; } = new(SymbolEqualityComparer.Default);
     public TypeLayout Statics { get; }
     public byte[] InitialData { get; }
@@ -57,13 +56,12 @@ internal sealed class Layouts
             var fields = definition.Layout.Fields.ToDictionary(field => field.Name);
             foreach (var field in type.GetMembers().OfType<IFieldSymbol>())
             {
-                if (field.IsConst || field.IsImplicitlyDeclared ||
-                    !VisibleToDerivedModule(field) && field.DeclaringSyntaxReferences.IsEmpty) continue;
+                if (field.IsConst || !VisibleToDerivedModule(field) && type.DeclaringSyntaxReferences.IsEmpty) continue;
                 var slot = field.IsStatic ? staticsByName.GetValueOrDefault(definition.Name + "." + field.Name)
                     : fields.GetValueOrDefault(field.Name);
                 if (slot == null || field.Type.ToDisplayString(FullName) != slot.Type)
                     throw new CompileException($"Layout mismatch for '{field}'.");
-                Offsets.Add(field, slot.Offset);
+                Offsets.Add(field.AssociatedSymbol ?? field, slot.Offset);
             }
         }
 
@@ -73,20 +71,11 @@ internal sealed class Layouts
         foreach (var type in compiler.Types)
         {
             var shared = type.IsGenericType ? new List<IFieldSymbol>() : statics;
-            var binding = new Substitution(type);
             var fields = new List<IFieldSymbol>();
             instances.Add(type, fields);
-            if (Site(type) is not TypeDeclarationSyntax declaration) continue;
-            var model = compiler.Model(declaration);
-            foreach (var member in declaration.Members.OfType<FieldDeclarationSyntax>())
-            {
-                if (member.Modifiers.Any(SyntaxKind.ConstKeyword)) continue;
-                foreach (var variable in member.Declaration.Variables)
-                {
-                    var field = binding.Member((IFieldSymbol)model.GetDeclaredSymbol(variable)!);
-                    (field.IsStatic ? shared : fields).Add(field);
-                }
-            }
+            if (type.TypeKind == TypeKind.Enum) continue;
+            foreach (var field in type.GetMembers().OfType<IFieldSymbol>())
+                if (!field.IsConst) (field.IsStatic ? shared : fields).Add(field);
             if (type.IsGenericType && shared.Count > 0) genericFields.Add(type, shared);
         }
 
@@ -161,7 +150,7 @@ internal sealed class Layouts
                 int offset = Align(end, slot.Alignment);
                 if (slot.Size > MaxSize - offset)
                     throw Error(Site(field), "Field storage exceeds the 16 MiB layout limit.");
-                Offsets.Add(field, offset);
+                Offsets.Add(field.AssociatedSymbol ?? field, offset);
                 string name = isStatic ? field.ContainingType.ToDisplayString(FullName) + "." + field.Name : field.Name;
                 metadata.Add(new FieldLayout(field.Type.ToDisplayString(FullName), name, offset,
                     field.Type.SpecialType == SpecialType.None ? field.Type.ContainingAssembly.Name : null));
@@ -175,6 +164,7 @@ internal sealed class Layouts
         }
     }
 
+    public int OffsetOf(IFieldSymbol field) => Offsets[field.AssociatedSymbol ?? field];
     public int SizeOf(ITypeSymbol type) => Storage(type).Size;
     public int AlignmentOf(ITypeSymbol type) => Storage(type).Alignment;
     public IReadOnlyList<int> ReferencesOf(ITypeSymbol type) => Storage(type).References;
@@ -197,12 +187,11 @@ internal sealed class Layouts
     {
         foreach (var field in fields)
         {
-            var declaration = (VariableDeclaratorSyntax)Site(field);
-            if (declaration.Initializer is not { } initializer) continue;
+            if (compiler.FieldInitializer(field) is not { } init) continue;
 
             // The initializer operation includes the conversion to the declared field type.
-            var model = compiler.Model(initializer);
-            var value = ((IFieldInitializerOperation)model.GetOperation(initializer)!).Value;
+            var initializer = init.Syntax;
+            var value = init.Value;
             if (value is IDefaultValueOperation) continue;
             if (!value.ConstantValue.HasValue)
             {
@@ -219,7 +208,7 @@ internal sealed class Layouts
                 throw Error(initializer, "Static fields require a constant initializer or default.");
             }
 
-            var data = bytes.AsSpan(Offsets[field]);
+            var data = bytes.AsSpan(OffsetOf(field));
             switch (value.ConstantValue.Value)
             {
                 case null: break;

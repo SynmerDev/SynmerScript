@@ -44,20 +44,19 @@ partial class FunctionEmitter
     }
 
     // An override can supply just one accessor. Roslyn binds the property and checks accessibility.
-    IMethodSymbol Accessor(IPropertyReferenceOperation op, bool setter)
+    IMethodSymbol? Accessor(IPropertyReferenceOperation op, bool setter)
     {
-        var property = op.Property;
-        while (true)
+        for (var property = op.Property; property != null; property = property.OverriddenProperty)
         {
             var method = setter ? property.SetMethod : property.GetMethod;
             if (method != null) return binding.Method(method, op.ConstrainedToType);
-            property = property.OverriddenProperty!;
         }
+        return null;
     }
 
     string PropertyGet(IPropertyReferenceOperation op, string? destination)
     {
-        var getter = Accessor(op, setter: false);
+        var getter = Accessor(op, setter: false)!;
         var setup = new StringBuilder();
         var receiver = CaptureReceiver(getter, op.Instance, setup);
         var args = Arguments(op.Arguments, setup);
@@ -69,14 +68,15 @@ partial class FunctionEmitter
         var setter = Accessor(property, setter: true);
         bool dispatch = property.Instance?.Syntax is not BaseExpressionSyntax;
         var setup = new StringBuilder();
-        var receiver = CaptureReceiver(setter, property.Instance, setup);
+        // A constructor can write its own getter-only property. A compound read still dispatches virtually.
+        var receiver = setter == null ? Get("$this") : CaptureReceiver(setter, property.Instance, setup);
         var args = Arguments(property.Arguments, setup);
         var type = Closed(property.Property.Type);
         var value = Temp(Representation(type));
         var slot = new Slot(type, value, Local: true);
         if (op is not ISimpleAssignmentOperation)
         {
-            var getter = Accessor(property, setter: false);
+            var getter = Accessor(property, setter: false)!;
             // The getter can modify its by-value index parameters. Preserve the originals for the setter.
             var inputs = args;
             foreach (var p in getter.Parameters)
@@ -88,9 +88,15 @@ partial class FunctionEmitter
             var read = Call(getter, property.Syntax, receiver, new(), inputs, dispatch);
             setup.AppendLine(Store(slot, read));
         }
-        // A setter can mutate its by-value parameter. Keep the assignment result separate.
-        var argument = Aggregate(type) ? ReadAddress(type, Get(value)) : Get(value);
-        var write = module.Call(setter, property.Syntax, $"{receiver} {string.Join(' ', args)} {argument}", dispatch ? receiver : null);
+        string write;
+        if (setter == null)
+            write = Store(AutoProperty(binding.Member(property.Property)), Get(value));
+        else
+        {
+            // A setter can mutate its by-value parameter. Keep the assignment result separate.
+            var argument = Aggregate(type) ? ReadAddress(type, Get(value)) : Get(value);
+            write = module.Call(setter, property.Syntax, $"{receiver} {string.Join(' ', args)} {argument}", dispatch ? receiver : null);
+        }
         return Block(Representation(type), $"{setup} {Update(slot, op, rhs, write)}");
     }
 
@@ -98,12 +104,19 @@ partial class FunctionEmitter
     {
         IParameterReferenceOperation p => p.Parameter.RefKind is RefKind.In or RefKind.RefReadOnlyParameter,
         IInstanceReferenceOperation => method.IsReadOnly,
-        IFieldReferenceOperation f => (f.Field.IsReadOnly && method.MethodKind != MethodKind.Constructor) ||
-            f.Instance is { } receiver && Closed(receiver.Type!).IsValueType && ReadonlyLocation(receiver),
+        IFieldReferenceOperation { Field.IsReadOnly: true } field => !CanInitialize(field),
+        IFieldReferenceOperation { Instance: { } receiver } =>
+            Closed(receiver.Type!).IsValueType && ReadonlyLocation(receiver),
         IPropertyReferenceOperation p => p.Property.ReturnsByRefReadonly,
         IInlineArrayAccessOperation index => ReadonlyLocation(index.Instance),
         _ => false
     };
+
+    // Only direct access through this qualifies, even if a local aliases the same object.
+    bool CanInitialize(IFieldReferenceOperation field) =>
+        (method.MethodKind == MethodKind.Constructor || method.IsInitOnly) &&
+        field.Instance is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } &&
+        SymbolEqualityComparer.Default.Equals(field.Field.ContainingType, method.OriginalDefinition.ContainingType);
 
     string MathIntrinsic(IInvocationOperation op)
     {

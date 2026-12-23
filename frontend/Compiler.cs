@@ -127,22 +127,16 @@ internal sealed partial class Compiler
                         var inline = (IAttributeOperation)model.GetOperation(attr)!;
                         constants.Add(((IObjectCreationOperation)inline.Operation).Arguments[0].Value);
                         break;
-                    case EqualsValueClauseSyntax { Parent: ParameterSyntax or EnumMemberDeclarationSyntax } value:
+                    case EqualsValueClauseSyntax value when
+                        value.Parent is ParameterSyntax or EnumMemberDeclarationSyntax ||
+                        value.Parent is PropertyDeclarationSyntax property && property.Modifiers.Any(SyntaxKind.StaticKeyword) ||
+                        value.Parent is VariableDeclaratorSyntax { Parent.Parent: FieldDeclarationSyntax field } &&
+                        (field.Modifiers.Any(SyntaxKind.StaticKeyword) || field.Modifiers.Any(SyntaxKind.ConstKeyword)):
                         constants.Add(((ISymbolInitializerOperation)model.GetOperation(value)!).Value);
                         break;
-                    case EqualsValueClauseSyntax { Parent: VariableDeclaratorSyntax
-                        { Parent.Parent: FieldDeclarationSyntax field } } value
-                        when field.Modifiers.Any(SyntaxKind.StaticKeyword) || field.Modifiers.Any(SyntaxKind.ConstKeyword):
-                        constants.Add(((IFieldInitializerOperation)model.GetOperation(value)!).Value);
-                        break;
-                    case BasePropertyDeclarationSyntax property when property is PropertyDeclarationSyntax or IndexerDeclarationSyntax:
-                        if (property is PropertyDeclarationSyntax { Initializer: not null } ||
-                            property.Parent is not InterfaceDeclarationSyntax && !property.Modifiers.Any(SyntaxKind.AbstractKeyword) &&
-                            property.AccessorList?.Accessors.Any(a => a.Body == null && a.ExpressionBody == null) == true)
-                            throw Error(property, "Properties require explicit get or set bodies, including init accessors.");
-                        break;
                     case MemberDeclarationSyntax member when member is not (BaseNamespaceDeclarationSyntax or
-                        FieldDeclarationSyntax or EnumMemberDeclarationSyntax or MethodDeclarationSyntax or ConstructorDeclarationSyntax or
+                        FieldDeclarationSyntax or PropertyDeclarationSyntax or IndexerDeclarationSyntax or
+                        EnumMemberDeclarationSyntax or MethodDeclarationSyntax or ConstructorDeclarationSyntax or
                         OperatorDeclarationSyntax or ConversionOperatorDeclarationSyntax):
                     case LocalFunctionStatementSyntax or AnonymousFunctionExpressionSyntax:
                         throw Error(node, $"Unsupported declaration or expression '{node.Kind()}'.");
@@ -260,8 +254,12 @@ internal sealed partial class Compiler
             throw new CompileException(string.Join(Environment.NewLine, errors.Select(d => d.ToString())));
     }
 
-    public static SyntaxNode Site(ISymbol symbol) => symbol.IsImplicitlyDeclared
-        ? Site(symbol.ContainingType) : symbol.DeclaringSyntaxReferences[0].GetSyntax();
+    public static SyntaxNode Site(ISymbol symbol) => symbol switch
+    {
+        IFieldSymbol { AssociatedSymbol: IPropertySymbol property } => Site(property),
+        { IsImplicitlyDeclared: true } => Site(symbol.ContainingType),
+        _ => symbol.DeclaringSyntaxReferences[0].GetSyntax()
+    };
 
     public static Exception Error(SyntaxNode site, string message)
     {

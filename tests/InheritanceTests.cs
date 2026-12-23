@@ -4,6 +4,24 @@ namespace SynmerScript.Tests;
 
 public class InheritanceTests : Scripts
 {
+    [Fact]
+    public void GetterOnlyVirtualUpdateInConstructor()
+    {
+        var wasm = Build("GetOnly", """
+            public class Base {
+                public virtual int N { get; } = 2;
+                protected Base() { N++; }
+            }
+            public class Derived : Base {
+                public override int N { get; } = 5;
+                int Read() => base.N * 10 + N;
+                public static int Run() => new Derived().Read();
+            }
+            """, ["Derived.Run=run"]);
+        using var vm = new Runtime(wasm);
+        Assert.Equal(65, vm.Call("run"));
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

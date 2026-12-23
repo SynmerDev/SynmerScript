@@ -17,7 +17,7 @@ internal sealed record ScriptMethod(string Id, Substitution Binding, IBlockOpera
 
 internal sealed class FieldInitializers
 {
-    public List<(IFieldSymbol, IFieldInitializerOperation)> Fields { get; } = [];
+    public List<(IFieldSymbol, ISymbolInitializerOperation)> Fields { get; } = [];
     public List<ScriptLocal> Locals { get; } = [];
 }
 
@@ -37,8 +37,9 @@ partial class Compiler
             var operation = Model(syntax).GetOperation(syntax);
             body = operation switch
             {
-                IMethodBodyBaseOperation definition => definition.BlockBody ?? definition.ExpressionBody!,
+                IMethodBodyBaseOperation definition => definition.BlockBody ?? definition.ExpressionBody,
                 IBlockOperation expression => expression,
+                null when syntax is AccessorDeclarationSyntax { Body: null, ExpressionBody: null } => null,
                 _ => throw Error(syntax, "Expected a method or accessor body.")
             };
             // The caller already zeroed a struct. An implicit this() still runs field initializers.
@@ -80,21 +81,25 @@ partial class Compiler
         if (operand is IParameterReferenceOperation param) addressTaken.Add(param.Parameter);
     }
 
+    public ISymbolInitializerOperation? FieldInitializer(IFieldSymbol field)
+    {
+        var initializer = Site(field) switch
+        {
+            VariableDeclaratorSyntax variable => variable.Initializer,
+            PropertyDeclarationSyntax property => property.Initializer,
+            _ => null
+        };
+        return initializer == null ? null : (ISymbolInitializerOperation)Model(initializer).GetOperation(initializer)!;
+    }
+
     // All constructors that run instance initializers emit the same analyzed
     // expressions in source order, including a synthesized default constructor.
-    FieldInitializers InstanceInitializers(INamedTypeSymbol type, Substitution binding)
+    FieldInitializers InstanceInitializers(INamedTypeSymbol type)
     {
-        var declaration = (TypeDeclarationSyntax)Site(type);
-        var model = Model(declaration);
         var result = new FieldInitializers();
-        foreach (var member in declaration.Members.OfType<FieldDeclarationSyntax>())
-        foreach (var variable in member.Declaration.Variables)
-        {
-            if (variable.Initializer is not { } initializer) continue;
-            var field = binding.Member((IFieldSymbol)model.GetDeclaredSymbol(variable)!);
-            if (!field.IsStatic)
-                result.Fields.Add((field, (IFieldInitializerOperation)model.GetOperation(initializer)!));
-        }
+        foreach (var field in type.GetMembers().OfType<IFieldSymbol>())
+            if (!field.IsStatic && FieldInitializer(field) is { } initializer)
+                result.Fields.Add((field, initializer));
         return result;
     }
 

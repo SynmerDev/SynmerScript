@@ -272,9 +272,9 @@ public class GenericTests : Scripts
     {
         var core = Build("Core", """
             public class Store<T> {
-                T item;
-                public Store(T item) { this.item = item; }
-                private T Read() => item;
+                T Item { get; }
+                public Store(T item) { Item = item; }
+                private T Read() => Item;
                 public T Get<U>(U other) { Util.Visit(other); return Read(); }
             }
             public static class Util {
@@ -292,6 +292,40 @@ public class GenericTests : Scripts
         using var vm = new Runtime(app, [core]);
         Assert.Equal(12, vm.Call("run"));
         Assert.Equal(11, vm.CallModule("Core", "count"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AutoPropertiesAcrossModules(bool publish)
+    {
+        string[] options = publish ? ["--publish-source"] : ["--instantiate", "Box<Node>"];
+        var core = Build("Core", """
+            public class Node { public int N { get; init; } = 40; }
+            public interface ISlot<T> { T Item { get; set; } }
+            public class Box<T> : ISlot<T> {
+                public static Box<T>? Last { get; private set; }
+                public virtual T Item { get; set; }
+                public Box(T item) { Item = item; Last = this; }
+            }
+            """, [], ["--library", .. options]);
+        var app = Build("Client", """
+            public class Container : Box<Node> {
+                public override Node Item { get; set; } = new Node { N = 1 };
+                public Container() : base(new Node()) {}
+                public static int Save() {
+                    ISlot<Node> slot = new Container();
+                    int n = slot.Item.N;
+                    slot.Item = new Node { N = n + 2 };
+                    return n;
+                }
+                public static int Read() => Box<Node>.Last!.Item.N;
+            }
+            """, ["Container.Save=save", "Container.Read=read"], "--reference", FilePath("Core.ref.dll"));
+        using var vm = new Runtime(app, [core]);
+        Assert.Equal(40, vm.Call("save"));
+        vm.Collect();
+        Assert.Equal(42, vm.Call("read"));
     }
 
     [Theory]

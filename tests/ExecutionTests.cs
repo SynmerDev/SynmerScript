@@ -5,6 +5,39 @@ public class ExecutionTests : Scripts
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
+    public void AutoProperties(bool optimize)
+    {
+        var wasm = Build("Properties", """
+            public readonly struct Pair {
+                public int X { get; }
+                public int Y { get; init; } = 7;
+                public Pair(int x) => X = x;
+            }
+            public class Box {
+                static int Step { get; set; } = 1;
+                int first = Step++;
+                public int Id { get; } = Step++;
+                int last = Step++;
+                public required Pair Value { get; init; }
+                public int Count { get; private set; }
+                public Box() : this(4) { Count++; }
+                Box(int n) { Id += n; Count = Step++; }
+                public static int Run() {
+                    var box = new Box { Value = new Pair(8) };
+                    var copy = box.Value with { Y = 9 };
+                    if (copy.X != 8 || copy.Y != 9 || box.Value.Y != 7 || default(Pair).Y != 0) return -1;
+                    return box.first * 1000 + box.Id * 100 + box.last * 10 + box.Count;
+                }
+            }
+            """, ["Box.Run=run"], optimize ? [] : ["--no-opt"]);
+        using var vm = new Runtime(wasm);
+        Assert.Equal(1635, vm.Call("run"));
+        Assert.Equal(6079, vm.Call("run"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
     public void ForwardStructResults(bool optimize)
     {
         string[] options = optimize ? ["--wat"] : ["--wat", "--no-opt"];
@@ -216,7 +249,7 @@ public class ExecutionTests : Scripts
         Assert.Contains("(memory.fill", wat);
     }
 
-    [Fact(Skip = "BE-309: constructor mutates readonly fields of other objects and static fields.")]
+    [Fact]
     public void ConstructorCopiesOtherReadonlyFields()
     {
         var wasm = Build("Readonly", """
@@ -235,6 +268,49 @@ public class ExecutionTests : Scripts
             """, ["C.Run=run"]);
         using var vm = new Runtime(wasm);
         Assert.Equal(0, vm.Call("run"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ReadonlyFieldReceiversDuringInitialization(bool optimize)
+    {
+        var wasm = Build("Receivers", """
+            struct Counter {
+                public int N;
+                public void Add(int n) => N += n;
+            }
+            struct Pair { public Counter Mutable; public readonly Counter Fixed; }
+            class Parent { protected readonly Counter inherited; }
+            class Child<T> : Parent {
+                readonly Pair pair;
+                public Child() {
+                    pair.Mutable.Add(1);
+                    pair.Fixed.Add(2);
+                    var alias = this;
+                    alias.pair.Mutable.Add(4);
+                    inherited.Add(8);
+                }
+                public int Extra { init { this.pair.Mutable.Add(value); base.inherited.Add(16); } }
+                public int Read() {
+                    pair.Mutable.Add(32);
+                    return pair.Mutable.N + pair.Fixed.N + inherited.N;
+                }
+            }
+            readonly struct Token {
+                readonly Counter counter;
+                public Token(int n) { counter = default; this.counter.Add(n); }
+                public int Extra { init => counter.Add(value); }
+                public int Read() => counter.N;
+            }
+            public class Test {
+                public static int Class() => new Child<int> { Extra = 64 }.Read();
+                public static int Struct() => new Token(2) { Extra = 3 }.Read();
+            }
+            """, ["Test.Class=class", "Test.Struct=struct"], optimize ? [] : ["--no-opt"]);
+        using var vm = new Runtime(wasm);
+        Assert.Equal(65, vm.Call("class"));
+        Assert.Equal(5, vm.Call("struct"));
     }
 
     [Fact]

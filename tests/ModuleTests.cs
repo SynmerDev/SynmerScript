@@ -86,6 +86,36 @@ public class ModuleTests : Scripts
         .Select(f => f.GetProperty("offset").GetInt32()).ToArray();
 
     [Fact]
+    public void AutoPropertyLayout()
+    {
+        var wasm = Build("Layout", """
+            public class Node {
+                public byte Kind;
+                public Node? Next { get; set; }
+                public short Tag;
+                public short Delta { get; } = -2;
+                public int Total => Tag + Delta;
+                static byte prefix = 1;
+                static int Seed { get; } = 43;
+                static Node? Head { get; set; }
+                public static int Run() {
+                    Head = new Node();
+                    return prefix + Seed + Head.Total;
+                }
+            }
+            """, ["Node.Run=run"]);
+        using var vm = new Runtime(wasm);
+        var layout = vm.Manifest.GetProperty("types")[0].GetProperty("layout");
+        Assert.Equal([0, 4, 8, 10], Offsets(layout));
+        Assert.Equal("<Next>k__BackingField", layout.GetProperty("fields")[1].GetProperty("name").GetString());
+        Assert.Equal([4], layout.GetProperty("references").Deserialize<int[]>()!);
+        var statics = vm.Manifest.GetProperty("statics");
+        Assert.Equal([0, 4, 8], Offsets(statics));
+        Assert.Equal([8], statics.GetProperty("references").Deserialize<int[]>()!);
+        Assert.Equal(42, vm.Call("run"));
+    }
+
+    [Fact]
     public void ViewFrameTracksOnlyOwner()
     {
         var wasm = Build("View", """

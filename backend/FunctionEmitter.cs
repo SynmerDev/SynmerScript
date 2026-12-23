@@ -72,6 +72,14 @@ internal sealed partial class FunctionEmitter
 
     public string Emit()
     {
+        if (function.Body == null && method.AssociatedSymbol is IPropertySymbol property)
+        {
+            var slot = AutoProperty(property);
+            var access = method.MethodKind == MethodKind.PropertySet ? Store(slot, Get("$p0"))
+                : Aggregate(slot.Type) ? Store(new(slot.Type, Get("$dest")), slot.Place) : Read(slot);
+            return $"(func {function.Id} {Signature(method)} {access})";
+        }
+
         var code = new StringBuilder();
         bool aggregateResult = Aggregate(method.ReturnType);
         foreach (var p in method.Parameters)
@@ -112,6 +120,12 @@ internal sealed partial class FunctionEmitter
         return $"(func {function.Id} {Signature(method)}\n{string.Join(' ', locals)}\n{push}\n(block $exit\n{code})\n{pop} {result})";
     }
 
+    Slot AutoProperty(IPropertySymbol property)
+    {
+        var address = property.IsStatic ? module.StaticBase(property.ContainingType) : Get("$this");
+        return new(property.Type, Add(address, compiler.Layouts.Offsets[property]));
+    }
+
     void EmitConstructor(StringBuilder code)
     {
         var target = function.Constructor;
@@ -119,7 +133,7 @@ internal sealed partial class FunctionEmitter
         {
             foreach (var (field, init) in initializers.Fields)
             {
-                var location = new Slot(field.Type, Add(Get("$this"), compiler.Layouts.Offsets[field]));
+                var location = new Slot(field.Type, Add(Get("$this"), compiler.Layouts.OffsetOf(field)));
                 code.AppendLine(Finish(Store(location, Value(init.Value))));
                 code.Append(ClearLocals(init.Locals));
             }

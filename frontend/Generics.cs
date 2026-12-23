@@ -2,8 +2,6 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
-using Microsoft.CodeAnalysis.Operations;
 
 namespace SynmerScript;
 
@@ -187,9 +185,8 @@ partial class Compiler
                     if (member is IFieldSymbol field)
                     {
                         Use(field.Type);
-                        if (HasGenerics && field.IsStatic && !field.IsImplicitlyDeclared &&
-                            Site(field) is VariableDeclaratorSyntax { Initializer: { } init })
-                            Scan(Model(init).GetOperation(init)!, new Substitution(type));
+                        if (HasGenerics && field.IsStatic && FieldInitializer(field) is { } init)
+                            Scan(init, new Substitution(type));
                     }
                     if (member is not IMethodSymbol m || m.IsGenericMethod || type.TypeKind == TypeKind.Enum ||
                         m.IsImplicitlyDeclared && (m.MethodKind == MethodKind.StaticConstructor || type.IsValueType))
@@ -213,7 +210,7 @@ partial class Compiler
                     {
                         if (!initializersByType.TryGetValue(owner, out var initializers))
                         {
-                            initializers = InstanceInitializers(owner, binding);
+                            initializers = InstanceInitializers(owner);
                             initializersByType.Add(owner, initializers);
                             foreach (var (_, init) in initializers.Fields) Scan(init.Value, binding, initializers.Locals);
                         }
