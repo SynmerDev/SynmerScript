@@ -121,7 +121,8 @@ partial class FunctionEmitter
                 if (field.Instance == null) address = module.StaticBase(symbol.ContainingType);
                 else if (Closed(field.Instance.Type!).IsReferenceType)
                 {
-                    address = NonNull(Value(field.Instance));
+                    address = Value(field.Instance);
+                    if (field.Instance is not IConditionalAccessInstanceOperation) address = NonNull(address);
                     if (owner != null) address = $"(local.tee {owner} {address})";
                 }
                 else address = StorageAddress(field.Instance, owner);

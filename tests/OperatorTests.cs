@@ -167,11 +167,14 @@ public class OperatorTests : Scripts
                 }
                 public static bool operator !=(Token? a, Token? b) => !(a == b);
                 public static implicit operator int(Token a) { calls++; return a.n; }
+                void Count() => calls++;
                 public static long Run() {
                     Token? a = new() { n = 7 };
                     Token? b = null;
                     if (a != new Token { n = 7 } || b == null) return -1;
                     if (b && a) return -2;
+                    if (b is { }) return -3;
+                    b?.Count();
                     long x = a ?? 10L;
                     long y = b ?? 20L;
                     return x * 1000 + y * 10 + calls;

@@ -7,10 +7,13 @@ namespace SynmerScript;
 
 partial class FunctionEmitter
 {
+    string? conditionalReceiver;
+
     // With a destination, emit a statement that writes an independent aggregate slot.
     // Without one, emit an expression whose result can outlive evaluation of later operands.
     string Value(IOperation op, Slot? destination = null)
     {
+        if (op is IConditionalAccessInstanceOperation) return conditionalReceiver!;
         var type = op.Type;
         if (type == null && op.ConstantValue is { HasValue: true, Value: null }) return I32(0);
         if (type == null) throw Error(op.Syntax, $"Expected a value, got '{op.Kind}'.");
@@ -19,6 +22,7 @@ partial class FunctionEmitter
         if (op.ConstantValue.HasValue)
             return Constants.Check(compiler, op, binding, executable: true)
                 ? Constant(Scalar(type), op.ConstantValue.Value) : "(unreachable)";
+        if (op is IConditionalAccessOperation access) return ConditionalAccess(access, type);
 
         // Updates and short-circuit expressions produce a value in their own storage.
         string CopyResult(string result) => destination is { } target ? Store(target, result) : result;
@@ -115,6 +119,25 @@ partial class FunctionEmitter
             ? $"(select {reference} {I32(0)} {match})"
             : $"(if {reference} (then (if (i32.eqz {match}) (then unreachable)))) {reference}";
         return Block("i32", $"(local.set {temp} {value}) {cast}");
+    }
+
+    string ConditionalAccess(IConditionalAccessOperation op, ITypeSymbol type)
+    {
+        if (!Closed(op.Operation.Type!).IsReferenceType)
+            throw Error(op.Syntax, "Conditional access requires a reference receiver.");
+
+        // Value roots the receiver and any reference result through the enclosing expression.
+        // A nested access can use the outer receiver while computing its own.
+        var receiver = Value(op.Operation);
+        var temp = Temp("i32");
+        var outer = conditionalReceiver;
+        conditionalReceiver = Get(temp);
+        var present = Value(op.WhenNotNull);
+        conditionalReceiver = outer;
+        var test = $"(local.tee {temp} {receiver})";
+        return type.SpecialType == System_Void
+            ? $"(if {test} (then {present}))"
+            : $"(if (result i32) {test} (then {present}) (else {I32(0)}))";
     }
 
     string Coalesce(string left, string right)

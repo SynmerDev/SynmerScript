@@ -146,8 +146,6 @@ internal sealed partial class Compiler
                         OperatorDeclarationSyntax or ConversionOperatorDeclarationSyntax):
                     case LocalFunctionStatementSyntax or AnonymousFunctionExpressionSyntax:
                         throw Error(node, $"Unsupported declaration or expression '{node.Kind()}'.");
-                    case PostfixUnaryExpressionSyntax post when post.IsKind(SyntaxKind.SuppressNullableWarningExpression):
-                        throw Error(node, "Null-forgiving expressions are forbidden.");
                 }
             }
         }

@@ -50,6 +50,10 @@ partial class FunctionEmitter
             case IDeclarationPatternOperation declaration:
                 match = MatchType(input, key, declaration.MatchedType, pattern.Syntax, declaration.DeclaredSymbol as ILocalSymbol);
                 break;
+            case IRecursivePatternOperation { DeconstructSymbol: null, DeconstructionSubpatterns.IsEmpty: true,
+                PropertySubpatterns.IsEmpty: true } empty:
+                match = MatchType(input, key, empty.MatchedType, pattern.Syntax, empty.DeclaredSymbol as ILocalSymbol);
+                break;
             default:
                 throw Error(pattern.Syntax, $"Unsupported pattern '{pattern.Kind}'.");
         }
@@ -70,15 +74,19 @@ partial class FunctionEmitter
             if (implements && variable != null) throw Error(site, "Struct boxing is unsupported.");
             return I32(implements ? 1 : 0);
         }
-        if (variable == null) compiler.RequireType(type, site);
+        // Value already validated the input, including Span and ReadOnlySpan.
+        bool sameType = SymbolEqualityComparer.Default.Equals(input, type);
+        if (variable == null && !sameType) compiler.RequireType(type, site);
         var match = I32(1);
         if (input.IsReferenceType && type.IsReferenceType)
         {
             // A var pattern also binds a null reference.
             if (target != null)
-                match = $"(call {module.Runtime("ss_is")} {key} {module.TypeId((INamedTypeSymbol)type)})";
+                match = sameType
+                    ? $"(i32.ne {key} {I32(0)})"
+                    : $"(call {module.Runtime("ss_is")} {key} {module.TypeId((INamedTypeSymbol)type)})";
         }
-        else if (!SymbolEqualityComparer.Default.Equals(input, type)) return I32(0);
+        else if (!sameType) return I32(0);
 
         if (variable is not { } slot) return match;
         var bind = Store(slot, key);

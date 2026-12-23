@@ -130,6 +130,7 @@ partial class Compiler
                 IVariableDeclaratorOperation variable => variable.Symbol,
                 ILocalReferenceOperation { IsDeclaration: true } reference => reference.Local,
                 IDeclarationPatternOperation declaration => declaration.DeclaredSymbol as ILocalSymbol,
+                IRecursivePatternOperation recursive => recursive.DeclaredSymbol as ILocalSymbol,
                 _ => null
             };
             if (local != null)
@@ -197,6 +198,7 @@ partial class Compiler
                 case IMemberReferenceOperation member: use(binding.Type(member.Member.ContainingType)); break;
                 case IIsTypeOperation test: UseTest(test.ValueOperand.Type, test.TypeOperand); break;
                 case ITypePatternOperation pattern: UseTest(patternInput, pattern.MatchedType); break;
+                case IRecursivePatternOperation pattern: UseTest(patternInput, pattern.MatchedType); break;
                 case IDeclarationPatternOperation { MatchedType: { } match }: UseTest(patternInput, match); break;
             }
         }

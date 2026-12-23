@@ -7,8 +7,9 @@ public class LanguageModules : Scripts
     public LanguageModules()
     {
         string[] methods = [
-            "Widths", "Construction", "Defaults", "Implicit", "Copy", "Borrow", "Iterate",
-            "NullTests", "Fallback", "Field", "NullWrite", "Index", "Named", "Postfix", "Bool", "Labels", "Range",
+            "Widths", "Construction", "Defaults", "Implicit", "Copy", "Borrow", "Iterate", "ViewPatterns",
+            "NullTests", "Fallback", "Field", "NullWrite", "Index", "Named", "Postfix",
+            "ConditionalAccess", "ConditionalResult", "Parenthesized", "EmptyPattern", "Bool", "Labels", "Range",
             "Unsigned", "Floating", "State", "Guard", "Generic", "Nested", "Partial"
         ];
         var exports = methods.Select(name => $"Cases.{name}={name}").ToArray();
@@ -16,6 +17,7 @@ public class LanguageModules : Scripts
     }
 
     const string SourceText = """
+        using System;
         using System.Runtime.CompilerServices;
 
         struct Token {
@@ -37,13 +39,15 @@ public class LanguageModules : Scripts
         class Node {
             public int N;
             public Node(int n) => N = n;
+            public void Visit(int n) => Cases.Mark(N + n);
         }
         struct Record {
             public Cell Value;
             public Node Link;
             public int Number { init => Value.N = value; }
         }
-        class Grid {
+        interface IGrid { Node? this[int i] { get; } }
+        class Grid : IGrid {
             public Node? Slot;
             public int Stored;
             public Grid Receiver() { Cases.Mark(1); return this; }
@@ -120,6 +124,18 @@ public class LanguageModules : Scripts
                 }
                 return digits * 10 + row[0].N;
             }
+            public static int ViewPatterns() {
+                Row row = default;
+                Span<Cell> view = row;
+                ReadOnlySpan<Cell> read = view;
+                if (!(view is { }) || !(default(ReadOnlySpan<Cell>) is { })) return -1;
+                if (view is { } alias) alias[0].N = 7;
+                switch (read) {
+                    case { } snapshot when snapshot[0].N == 7:
+                        return view switch { { } => snapshot.Length };
+                    case { }: return -2;
+                }
+            }
 
             static Node? Find(bool found) { Mark(1); return found ? new(7) : null; }
             public static int NullTests(bool found) {
@@ -158,6 +174,27 @@ public class LanguageModules : Scripts
                 Cell index = new() { N = 4 };
                 int old = grid[index]++;
                 return old * 1000 + grid.Stored * 10 + index.N;
+            }
+            static Grid? Lookup(int depth) {
+                Mark(1);
+                return depth == 0 ? null : new Grid { Slot = depth == 1 ? null : new Node(5) };
+            }
+            public static int ConditionalAccess(int depth) {
+                ((IGrid?)Lookup(depth))?[Mark(2)]?.Visit(Mark(4));
+                return trace;
+            }
+            public static int ConditionalResult(int depth) {
+                var node = Lookup(depth)?.Pending ?? new Node(Mark(3));
+                return trace * 10 + node.N;
+            }
+            public static int Parenthesized(int depth) => (Lookup(depth)?.Slot)!.N;
+            public static int EmptyPattern(int depth) {
+                IGrid grid = Lookup(depth)!;
+                return grid switch {
+                    Grid { } g when g.Slot is { } item => item.N,
+                    { } => 1,
+                    _ => 0
+                };
             }
 
             public static int Bool(bool b) {
@@ -217,6 +254,7 @@ public class LanguageTests(LanguageModules scripts) : IClassFixture<LanguageModu
     [InlineData("Copy", 2_8_4)]
     [InlineData("Borrow", 4_5_5)]
     [InlineData("Iterate", 173_1)]
+    [InlineData("ViewPatterns", 3)]
     [InlineData("NullTests", 11_10, 0)]
     [InlineData("NullTests", 11_01, 1)]
     [InlineData("Fallback", 12_2, 0)]
@@ -227,6 +265,16 @@ public class LanguageTests(LanguageModules scripts) : IClassFixture<LanguageModu
     [InlineData("Index", 123_7, 1)]
     [InlineData("Named", 123456_37_69)]
     [InlineData("Postfix", 5_46_4)]
+    [InlineData("ConditionalAccess", 1, 0)]
+    [InlineData("ConditionalAccess", 123, 1)]
+    [InlineData("ConditionalAccess", 12349, 2)]
+    [InlineData("ConditionalResult", 13_3, 0)]
+    [InlineData("ConditionalResult", 123_3, 1)]
+    [InlineData("ConditionalResult", 12_5, 2)]
+    [InlineData("Parenthesized", 5, 2)]
+    [InlineData("EmptyPattern", 0, 0)]
+    [InlineData("EmptyPattern", 1, 1)]
+    [InlineData("EmptyPattern", 5, 2)]
     [InlineData("Bool", 7, 0)]
     [InlineData("Bool", 3, 1)]
     [InlineData("Labels", 123)]
@@ -259,13 +307,16 @@ public class LanguageTests(LanguageModules scripts) : IClassFixture<LanguageModu
         }
     }
 
-    [Fact]
-    public void UnmatchedSwitchExpressionTraps()
+    [Theory]
+    [InlineData("Partial", 0)]
+    [InlineData("Parenthesized", 0)]
+    [InlineData("Parenthesized", 1)]
+    public void TrapsWithAndWithoutOptimization(string entry, int input)
     {
         foreach (var module in scripts.Modules)
         {
             using var vm = new Runtime(module);
-            Assert.Throws<TrapException>(() => vm.Call("Partial", 0));
+            Assert.Throws<TrapException>(() => vm.Call(entry, input));
         }
     }
 }

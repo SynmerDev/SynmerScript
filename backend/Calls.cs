@@ -23,6 +23,7 @@ partial class FunctionEmitter
     string CaptureReceiver(IMethodSymbol target, IOperation? receiver, StringBuilder setup)
     {
         if (receiver == null) return "";
+        if (receiver is IConditionalAccessInstanceOperation) return Value(receiver);
         var temp = Temp("i32");
         bool reference = Closed(receiver.Type!).IsReferenceType;
         var value = reference || (!target.IsReadOnly && ReadonlyLocation(receiver))

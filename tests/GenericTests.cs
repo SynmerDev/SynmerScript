@@ -54,6 +54,56 @@ public class GenericTests : Scripts
             t => t.GetProperty("name").GetString() == "Api.Pair<System.Int64>");
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OptionalValues(bool published)
+    {
+        string optional = Path.Combine(AppContext.BaseDirectory, "stdlib", "Optional.cs");
+        string[] options = [optional];
+        if (published)
+        {
+            Compile(optional, "--library", "--publish-source", "-o", FilePath("Std.wasm")).Success();
+            options = ["--reference", FilePath("Std.ref.dll")];
+        }
+        var app = Build("Scores", """
+            using SynmerScript;
+            struct Score { public int Points; }
+            public static class Scores {
+                static int calls;
+                static int Fallback() { calls++; return 9; }
+                public static int Read(bool played) {
+                    Optional<int> score = played ? new Optional<int>(0) : default;
+                    calls = 0;
+                    int result = score.ValueOr(Fallback());
+                    return calls * 100 + (score.HasValue ? 10 : 0) + result;
+                }
+                public static int Copy() {
+                    Score score = new() { Points = 4 };
+                    var item = new Optional<Score>(score);
+                    score.Points = 8;
+                    if (!item.TryGetValue(out var copy)) return -1;
+                    copy.Points++;
+                    return item.Value.Points * 10 + copy.Points;
+                }
+                public static int Clear() {
+                    Optional<int> score = new(7);
+                    score = default;
+                    int result = 42;
+                    return score.TryGetValue(out result) ? -1 : result;
+                }
+                public static int Empty() => default(Optional<int>).Value;
+            }
+            """, ["Scores.Read=read", "Scores.Copy=copy", "Scores.Clear=clear", "Scores.Empty=empty"], options);
+        Compile([Source("Invalid", "class C { SynmerScript.Optional<C> item; }"), .. options]).Failure("CS0453");
+        using var vm = new Runtime(app, published ? [FilePath("Std.wasm")] : []);
+        Assert.Equal(1_0_9, vm.Call("read", 0));
+        Assert.Equal(1_1_0, vm.Call("read", 1));
+        Assert.Equal(4_5, vm.Call("copy"));
+        Assert.Equal(0, vm.Call("clear"));
+        Assert.Throws<TrapException>(() => vm.Call("empty"));
+    }
+
     [Fact]
     public void ClosedExportsWithoutSources()
     {

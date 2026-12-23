@@ -48,8 +48,8 @@
 | FE-205 | 局部变量、`var`、`default`、`default(T)` | ✅ | 由 Roslyn 推断类型并检查确定赋值。结构体默认值为全零 |
 | FE-206 | `const` 字段和局部常量 | 🟡 | 可用受支持类型的常量表达式。即使 Roslyn 已折叠结果，仍检查原表达式的类型和运算 |
 | FE-207 | 类和接口引用 `T`、`T?`、`null` | ✅ | 可空标注不影响表示。内建引用比较按对象身份判断。`==` 和 `!=` 可调用重载，`is null` 和 `is not null` 直接判空 |
-| FE-208 | 可空值类型 | ⬜ | `int?` 等 `Nullable<T>` 不能用作脚本类型 |
-| FE-209 | 空值运算符 | 🟡 | 类和接口引用支持 `??` 和 `??=`。仅在左侧为空时求值右侧，`??=` 此时才写回。`?.`、`?[]` 和后缀空值抑制符 `!` 不可用 |
+| FE-208 | C# 可空值类型及相关运算 | 🚫 | 不支持 `int?` 等 `Nullable<T>`、可空值类型转换、运算符提升和 `bool?` 三值逻辑。条件访问也不能产生可空值类型。值缺失用标准库的 [`Optional<T>`](#标准库可选值) 表示 |
+| FE-209 | 引用类型空值运算符 | ✅ | 类和接口引用支持 `?.`、`?[]`、`??`、`??=` 和后缀 `!`。条件访问的结果限引用类型或 `void`。`??` 和 `??=` 仅在左侧为空时求值右侧，`??=` 此时才写回 |
 | FE-210 | 元组、解构、匿名类型 | ⬜ | 多个返回字段可封装成具名结构体 |
 | FE-211 | `object` 变量、装箱 | ⬜ | 内建引用相等比较中的隐式 `object` 转换由后端单独处理 |
 | FE-212 | `typeof`、`sizeof`、反射 | 🟡 | `sizeof` 可用于支持的内建标量类型，结果为 `int` 常量，宽度见 FE-801。`typeof` 和反射不可用 |
@@ -57,6 +57,43 @@
 | FE-214 | 类型别名与结构相同的值类型 | ✅ | 别名保留原类型身份。布局相同的不同结构体仍是独立类型，隐式互换需要相应的用户定义转换 |
 | FE-215 | 类和接口的引用转换与类型判断 | ✅ | 向上转型保留原引用。`a is B` 和 `a is B b` 按实际类的继承链或接口实现判断，空值返回假。`a as B` 不匹配时返回空，`(B)a` 对不兼容的非空对象触发 trap。强制转换保留空引用，仍须遵守可空诊断 |
 | FE-216 | `dynamic` | 🚫 | 脚本不能用 `dynamic` 将成员查找或重载解析推迟到运行时 |
+
+#### 引用类型的条件访问
+
+`root?.Children?[NextIndex()]?.Visit()` 对每个接收者只求值一次。`root` 或 `Children` 为空时跳过下标计算，索引器返回空时跳过 `Visit()`。短路时，引用结果为 `null`，`void` 调用直接结束。括号会结束当前条件访问链。
+
+后缀 `!` 只影响 Roslyn 对该表达式的可空分析，保留原引用。`(root?.Child)!.Visit()` 在 `root` 或 `Child` 为空时仍会触发 trap。
+
+若 `node.HP` 是 `int`，可写 `node is { } n ? n.HP : 0`。`node?.HP ?? 0` 的中间结果为 `int?`，受 FE-208 限制。
+
+#### 标准库可选值
+
+[`SynmerScript.Optional<T>`](../../stdlib/Optional.cs) 是带有 `where T : struct` 约束的只读结构体。`default(Optional<T>)` 表示空，`new Optional<T>(value)` 表示有值，即使传入的是 `default(T)`。给变量重新赋 `default` 即可清空。
+
+```csharp
+using SynmerScript;
+
+public static class Score
+{
+    public static int Read(bool played)
+    {
+        Optional<int> score = played ? new Optional<int>(0) : default;
+        return score.ValueOr(-1);
+    }
+}
+```
+
+- `HasValue` 为真时，`Value` 返回保存的值。读取空实例的 `Value` 会触发 [trap](runtime.md#失败与生命周期)。
+- `TryGetValue(out T result)` 返回是否有值，空时写入 `default(T)`。
+- `ValueOr(T fallback)` 在空时返回备用值。调用前会求值实参，需要按需计算时可用 `TryGetValue(out var value)` 分支。
+
+单模块脚本可将 `stdlib/Optional.cs` 与脚本源码一起编译。多个模块共享该类型时，按[泛型库发布流程](compiler.md#泛型编译与发布)构建一次标准库，各模块引用同一份 `Std.ref.dll`。将上例保存为 `tmp/Score.cs` 后，在仓库根目录执行以下命令，传入 `0` 时返回 `-1`，传入 `1` 时返回 `0`。
+
+```powershell
+dotnet bin/Debug/net8.0/SynmerScript.dll --library --publish-source -o tmp/Std.wasm stdlib/Optional.cs
+dotnet bin/Debug/net8.0/SynmerScript.dll --reference tmp/Std.ref.dll --export Score.Read=read tmp/Score.cs
+dotnet runtime/bin/Debug/net8.0/SynmerScript.Host.dll --dependency tmp/Std.wasm tmp/Score.wasm read 0
+```
 
 ### 2.3 类型成员与构造
 
@@ -190,7 +227,7 @@ public struct Count : IAdd<Count>
 | FE-508 | `break`、`continue`、`return` | ✅ | `for` 的 `continue` 仍执行迭代部分，`do…while` 的 `continue` 仍检查循环条件 |
 | FE-509 | `switch` 语句 | 🟡 | 支持布尔值、整数、枚举、浮点数和脚本引用等输入。支持常量、多标签、`default`、FE-511 所列模式和 `when` 守卫 |
 | FE-510 | `foreach` | 🟡 | 可直接按值遍历内联数组、`Span<T>` 和 `ReadOnlySpan<T>`。不能按 `ref` 或 `ref readonly` 遍历 |
-| FE-511 | 模式匹配、`switch` 表达式 | 🟡 | 支持常量（含 `null`）、关系、类型、声明、`var` 和 `not`、`and`、`or` 组合模式。`switch` 表达式支持 `_` 和 `when`，按顺序选择第一个匹配且守卫为真的分支。没有匹配时触发 trap。属性、位置和列表模式不可用 |
+| FE-511 | 模式匹配、`switch` 表达式 | 🟡 | 支持常量（含 `null`）、关系、类型、声明、`var` 和 `not`、`and`、`or` 组合模式。空属性模式 `x is { }` 匹配非空值，`x is { } v` 同时绑定变量。带成员条件的属性模式、位置模式和列表模式不可用。`switch` 表达式支持 `_` 和 `when`，按顺序选择第一个匹配且守卫为真的分支。没有匹配时触发 trap |
 | FE-512 | `goto` 跳转 | 🚫 | 包括跳转到语句标签的 `goto`、`goto case` 和 `goto default`。可用循环和结构化分支 |
 | FE-513 | `throw`、`try/catch/finally` | ⬜ | 可恢复的失败可用返回值和 `out` 参数表示。脚本不能捕获 trap |
 | FE-514 | 空语句 | ✅ | 循环体和分支可为空语句 |

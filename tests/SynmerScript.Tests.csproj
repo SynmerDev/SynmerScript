@@ -13,6 +13,7 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" PrivateAssets="all" />
     <ProjectReference Include="../SynmerScript.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="../runtime/SynmerScript.Host.csproj" />
+    <None Include="../stdlib/Optional.cs" Link="stdlib/Optional.cs" CopyToOutputDirectory="PreserveNewest" />
     <Using Include="Xunit" />
     <AssemblyMetadata Include="Compiler" Value="$(MSBuildThisFileDirectory)../bin/$(Configuration)/$(TargetFramework)/SynmerScript.dll" />
   </ItemGroup>

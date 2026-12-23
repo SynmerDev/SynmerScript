@@ -32,6 +32,7 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Executi
 |---|---|
 | FE-109、BE-301 | `SpecializeTypesAndInferredMethods` 覆盖嵌套类型实参、结构体复制、泛型类中的泛型方法、虚调用、类型推断、ref 交换和 new 约束。`ConstraintsDefaultsAndRecursiveCalls` 覆盖接口约束、默认值和同实参递归 |
 | FE-109、BE-106 | `RejectInvalidSpecialization` 检查约束、无效实例、发布参数和扩大类型的递归。前端拒绝用例见 FE-109 |
+| FE-109、FE-208、BE-502 | `OptionalValues` 将 [Optional.cs](../../stdlib/Optional.cs) 与调用方一起编译或作为源码库发布。验证空值与零值、`ValueOr` 实参求值、结构体副本、清空后的 `TryGetValue` 输出、空 `Value` 触发 trap，以及引用类型实参触发 CS0453 |
 | FE-316、FE-406、FE-407、BE-315、BE-502 | `ExtensionsAndIndexersAcrossModules` 在预实例化和源码发布两种模式下分别开关优化，验证泛型扩展方法推断、按引用修改、只读借用，以及库中通过接口对派生类虚索引器执行复合赋值 |
 | BE-501、BE-502 | `ClosedExportsWithoutSources`、`PublicSignaturesExportClosedTypes` 验证预实例化、签名自动导出及缺源码诊断。`SourcePackageAndBinaryExportsCanCoexist` 核对二进制优先和源码摘要。`PublishedBodyUsesOriginalPrivateState` 验证源码实例化保持原始字段归属。`OverrideThroughNonGenericLibraryBase` 检查经非泛型中间类和接口继承的封闭泛型槽位 |
 | RT-209、RT-312 | `SiblingsShareIdentityDispatchAndStaticRoots` 验证兄弟模块的类型判断、接口派发、派生类重写、静态计数、不同模块同名实参的隔离与 GC 保活。[LoaderTests.cs](../../tests/LoaderTests.cs) 的 `ConflictingGenericInstance` 拒绝摘要、布局和静态区冲突 |
@@ -63,7 +64,7 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Executi
 | FE-101、FE-102、FE-103、FE-107 | `MultipleFilesShareNamesAndConstants` 跨文件绑定两种命名空间、全局导入、静态导入、别名与嵌套枚举，条件编译选中结果 11。未导出的公开方法不能调用。拒绝覆盖两种诊断指令 |
 | FE-104、FE-105、FE-106、FE-108、FE-109 | 拒绝顶级语句、partial、file、Flags、泛型虚方法、泛型接口实例方法、变体与不满足约束的类型。`ModuleTests.InvalidCompilerOptions` 拒绝传入项目文件。`StaticBytesAndArrayStride` 接受内联数组特性 |
 | FE-201、FE-202、FE-205、FE-206 | `IntegerResults`、`FloatingPointAndMath`、`MultipleFilesShareNamesAndConstants`、`CallsAndCopies` 验证标量、枚举、类型推断、两种 default 及命名常量。拒绝未赋值局部量和含禁用运算的常量 |
-| FE-203、FE-204、FE-208、FE-209、FE-210、FE-211、FE-212 | 接受 `??` 和 `sizeof(int)`。拒绝 `sizeof(decimal)`、char、decimal、两种本机整数、字符串、nameof、可空值类型、空值抑制、元组、object 和装箱比较 |
+| FE-203、FE-204、FE-208、FE-209、FE-210、FE-211、FE-212 | 接受 `??`、后缀 `!` 和 `sizeof(int)`。拒绝 `sizeof(decimal)`、char、decimal、两种本机整数、字符串、nameof、可空值类型、元组、object 和装箱比较。字段和索引器的条件访问产生 `int?` 时，即使随后使用 `?? 0` 也拒绝编译 |
 | FE-207、FE-213、FE-214 | `CallsAndCopies` 检查引用身份，`MultipleFilesShareNamesAndConstants` 检查别名。拒绝同布局异名结构体的隐式赋值，逐项验证 CS8600、CS8601、CS8602、CS8603、CS8604、CS8618、CS8625 |
 | FE-301、FE-302、FE-305、FE-307、FE-308、FE-310、FE-311、FE-313、FE-314、FE-315 | `CallsAndCopies` 验证密封类、只读结构体、构造顺序、必填字段、显式访问器和标量 new()。`InvalidObjectsTrap` 的 uninitialized 行展示宿主直接构造后读取未初始化引用的后果。接受结构体字段初值、自定义无参结构体构造器、目标类型推断的类构造和显式 init。拒绝结构体带字段初值却缺少实例构造器、在普通方法中写入 `init` 属性、只读赋值、漏填 required、嵌套成员初始化和自动属性 |
 | FE-303、FE-312、FE-315 | `ConstructionAndSlots` 验证先声明派生类、`this` 与 `base` 链、字段初值执行次数、构造期间的动态派发和 `new virtual`。`SynthesizedConstructorSelectsAccessibleBase` 验证隐式基类调用的可见性及可选 `in` 参数。`InheritedAccessorsAndTypedCalls` 验证隐藏字段和仅重写 getter 时的继承 setter |
@@ -73,7 +74,7 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Executi
 | FE-406、FE-407、FE-408、FE-409、FE-410 | 拒绝 `ref readonly` 类引用参数、ref 局部与返回、局部函数、Lambda、变长参数和 async |
 | FE-501、FE-502、FE-503、FE-504、FE-505、FE-506 | `CallsAndCopies`、`ViewsAndBounds`、`BranchesAndLoops` 及数值测试覆盖赋值、自增、移位、短路、受检运算和转换。拒绝浮点取余、常量溢出及未受检的动态浮点转整数 |
 | FE-507、FE-508、FE-509、FE-510、FE-514 | `BranchesAndLoops` 验证循环、跳转、多标签、无匹配及空语句。`ViewsAndBounds` 验证只读视图遍历。接受布尔或带 `when` 的 `switch` 以及直接遍历内联数组，拒绝按引用遍历 |
-| FE-215、FE-511、FE-512、FE-513、FE-515 | `ReferenceConversions` 检查向上转型、跨层 `is` 类型测试和局部变量绑定、`as`、强制向下转型、空值和不兼容引用 trap。接受 `is null`，拒绝属性模式、含 decimal 的常量模式、goto、throw 和 using 资源语句 |
+| FE-215、FE-511、FE-512、FE-513、FE-515 | `ReferenceConversions` 检查向上转型、跨层 `is` 类型测试和局部变量绑定、`as`、强制向下转型、空值和不兼容引用 trap。接受 `is null`，拒绝带成员条件的属性模式、含 decimal 的常量模式、goto、throw 和 using 资源语句 |
 | FE-601、FE-602、FE-603、FE-604、FE-605 | `ViewsAndBounds` 验证两种视图、长度、别名和动态边界。拒绝非法内联数组声明、含引用元素、只读写入、常量越界、视图构造、Slice、倒数索引和 stackalloc |
 | FE-606、FE-607 | 拒绝数组返回和集合表达式所在的脚本，以及缺少引用的 List 类型 |
 | FE-701、FE-702、FE-703 | `FloatingPointAndMath`、`IntegerResults` 检查 MathF、NaN 和整数极值。拒绝 Round 多参数重载、MathF.PI 及 Math.Abs |
@@ -104,7 +105,7 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Executi
 |---|---|
 | FE-316、FE-501、FE-505、BE-305、BE-306、BE-412 | `ValuesAndWriteback` 在默认优化和 `--no-opt` 下检查一元和二元运算、普通与受检重载、索引器求值次数、前后缀结果、复合赋值的读写转换和 `foreach` 元素转换 |
 | FE-404、BE-303、BE-402、BE-412 | `BorrowedOperandsAndNumericConversions` 检查 `in` 参数对同址写入的可见性、经用户转换执行内建自增时的窄值回绕及受检溢出 |
-| FE-207、FE-209、FE-504、BE-307、BE-310 | `TruthAndShortCircuit` 记录 `true`、`false` 和按位逻辑重载的调用顺序。`EqualityAndCoalescing` 验证引用相等重载、继承的真值判断和 `??` 对非空左侧的转换 |
+| FE-207、FE-209、FE-504、BE-307、BE-310 | `TruthAndShortCircuit` 记录 `true`、`false` 和按位逻辑重载的调用顺序。`EqualityAndCoalescing` 验证引用相等重载、继承的真值判断、`??` 对非空左侧的转换，以及 `?.` 和 `is { }` 判空时跳过相等重载 |
 | FE-109、FE-209、BE-501、BE-502 | `GenericOperatorsAcrossModules` 分别使用预实例化和源码发布，验证泛型结构体加法、泛型 `??` 对零值的转换和仅目标类型不同的显式转换 |
 | BE-206、BE-305、BE-502 | `OperatorKeepsGetterResultAcrossAllocation` 强制右侧分配触发 GC，检查跨模块加法收到的左侧对象 |
 
@@ -114,14 +115,16 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Executi
 
 用例见 [ModuleTests.cs](../../tests/ModuleTests.cs)、[ExecutionTests.cs](../../tests/ExecutionTests.cs)、[LanguageTests.cs](../../tests/LanguageTests.cs) 和 [GcTests.cs](../../tests/GcTests.cs)。
 
-`LanguageTests` 为同一份脚本生成默认优化和 `--no-opt` 两个模块。每个输入分别用独立运行时验证两份结果。下表中的入口名对应 `ResultsWithAndWithoutOptimization` 的第一个参数。使用 `Mark` 的入口将求值顺序记录在返回值的高位。
+`LanguageTests` 为同一份脚本生成默认优化和 `--no-opt` 两个模块。每个输入分别用独立运行时验证两份结果。下表中的入口名对应 `ResultsWithAndWithoutOptimization` 和 `TrapsWithAndWithoutOptimization` 的第一个参数。使用 `Mark` 的入口用返回值记录求值顺序。
 
 | 契约 | 脚本入口及验证点 |
 |---|---|
 | FE-212、FE-305、FE-311 至 FE-315 | `Widths` 检查基础类型大小。`Construction`、`Defaults`、`Implicit` 区分字段初值、构造器链、显式和隐式无参构造、泛型 `new()`、`default` 与 `init` 的执行顺序 |
 | FE-314、FE-406、FE-510 | `Copy` 检查 `with` 对值字段和引用字段的浅复制。`Borrow` 验证只读参数调用可变方法时复制，且仍能观察同址写入。`Iterate` 验证直接遍历内联数组时复制当前元素并读到后续元素的修改 |
 | FE-209、FE-316、BE-305、BE-310 | `NullTests`、`Fallback`、`Field`、`NullWrite`、`Index` 验证判空、短路、写回次数和赋值结果。`Named`、`Postfix` 检查命名下标的求值顺序和两个访问器各自的结构体实参副本 |
-| FE-509、FE-511、BE-313 | `Bool`、`Labels`、`Guard` 验证布尔分支、守卫顺序和模式绑定。`Range`、`Unsigned`、`Floating`、`State`、`Generic` 验证组合模式、无符号边界、NaN、枚举及泛型常量匹配。`Nested` 检查未选分支跳过除零。`Partial` 的命中与未命中分别返回指定值和触发 `UnmatchedSwitchExpressionTraps` 所检查的 trap |
+| FE-209、FE-318、BE-310 | `ConditionalAccess`、`ConditionalResult` 验证接收者只求值一次、接口索引器派发、下标和实参短路、属性读取及空结果回退。`Parenthesized` 验证括号结束条件访问链，后缀 `!` 保留空引用，解引用时触发 trap |
+| FE-511、FE-602、BE-313 | `EmptyPattern` 检查非空判断、类型收窄和守卫中的变量绑定。`ViewPatterns` 在 `is` 和两种 `switch` 中检查空属性模式，覆盖默认视图、可写视图与只读视图以及绑定后的别名写入 |
+| FE-509、FE-511、BE-313 | `Bool`、`Labels`、`Guard` 验证布尔分支、守卫顺序和模式绑定。`Range`、`Unsigned`、`Floating`、`State`、`Generic` 验证组合模式、无符号边界、NaN、枚举及泛型常量匹配。`Nested` 检查未选分支跳过除零。`Partial` 匹配时返回指定值，未匹配时触发 trap |
 
 以下用例覆盖模块生成、存储、调用和控制流。
 
@@ -136,6 +139,7 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Executi
 | BE-212、BE-304、BE-310、BE-502 | `ForwardStructResults` 在默认优化和 `--no-opt` 下检查跨模块虚调用、接口 getter、泛型构造、转换、条件分支、`with` 和一元运算的返回值及直写路径 |
 | BE-206、BE-212、BE-306 | `StructDestinationCannotOverwriteInputs` 检查同址借用、实例接收者、初始化器自引用、静态字段和局部视图别名。`StructResultRootedDuringAndAfterConstruction` 在结构体构造期间及调用返回后触发 GC，验证局部结果槽中的引用 |
 | BE-206、BE-207 | `StackLinkAcrossModules`、`EarlierOperandSurvivesAllocationAndConstructor` 验证跨分配的存活性。`ContinueClearsBranchAndConditionRoots` 检查从 switch 跳出时分支局部根和条件临时根均释放 |
+| BE-206、BE-310 | `ConditionalAccessKeepsReceiverAndResultAlive` 分别在条件调用的实参和外层调用的下一实参中触发 GC，检查接收者和返回对象均存活到使用时 |
 | BE-208、BE-209、BE-210 | `InvalidObjectsTrap` 验证空引用解引用。`ViewFrameTracksOnlyOwner` 核对视图副本 12 字节、长度偏移 4、唯一根偏移 8。`ViewsAndBounds` 检查下标只求值一次、首尾、−1 和等于长度两种越界 |
 | BE-301、BE-302、BE-303 | `CallsAndCopies` 的 Shallow、Named、Borrow 验证接收者和隐藏结果地址顺序、命名实参按源码求值、默认值及 ref/in/out 的别名行为 |
 | BE-304、BE-305、BE-306 | `CallsAndCopies` 的 Init、Property、Setter 记录构造实参、字段初值、构造器、初始化器和访问器的执行顺序。检查属性后缀递增只捕获一次接收者和 setter 修改副本后赋值结果仍独立 |

@@ -25,6 +25,7 @@ public class HeapModules : Scripts
                 }
                 public int Read() => Value;
                 public int Combine(Big other) => Value * 100 + other.Value;
+                public Big Next(int offset) => Make(Value + offset);
                 public static Big operator +(Big a, Big b) { a.Value = a.Combine(b); return a; }
             }
             public class Ring {
@@ -62,6 +63,8 @@ public class HeapModules : Scripts
                     return link.Target;
                 }
                 static int Pair(Big a, Big b) => a.Value * 100 + b.Value;
+                static int Offset() { Big.Churn(); return 1; }
+                public static int Conditional() => Pair(Big.Make(10)?.Next(Offset())!, Big.Make(Offset()));
                 static Link MakeLink() => new(40);
                 public static int Construct() {
                     Link link = MakeLink();
@@ -135,6 +138,7 @@ public class HeapModules : Scripts
             }
             """, ["Graph.Seed=seed", "Graph.StackOnly=stack", "Graph.Args=args", "Graph.View=view",
                 "Graph.Inline=inline", "Graph.Guard=guard", "Graph.Update=update", "Graph.Construct=construct",
+                "Graph.Conditional=conditional",
                 "Graph.ExitScope=exit", "Graph.Cycle=cycle", "Graph.Head=head", "Graph.Clear=clear", "Graph.Fresh=fresh"],
             "--reference", FilePath("Pool.ref.dll"));
     }
@@ -184,6 +188,13 @@ public class GcTests(HeapModules scripts) : IClassFixture<HeapModules>
     {
         using var vm = scripts.Open();
         Assert.Equal(1122, vm.Call("args", receiver));
+    }
+
+    [Fact]
+    public void ConditionalAccessKeepsReceiverAndResultAlive()
+    {
+        using var vm = scripts.Open();
+        Assert.Equal(1101, vm.Call("conditional"));
     }
 
     [Fact]
