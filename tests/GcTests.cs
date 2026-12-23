@@ -1,0 +1,186 @@
+namespace SynmerScript.Tests;
+
+public class HeapModules : Scripts
+{
+    public string Pool { get; }
+    public string Main { get; }
+
+    public HeapModules()
+    {
+        Pool = Build("Pool", """
+            using System.Runtime.CompilerServices;
+            [InlineArray(4500)] public struct Payload { int first; }
+            public class Big {
+                public int Value;
+                public Payload Data;
+                public Big(int n, bool churn) {
+                    Value = n;
+                    Data[0] = n;
+                    Data[1] = n + 1;
+                    if (churn) Churn();
+                }
+                public static Big Make(int n) => new Big(n, false);
+                public static void Churn() {
+                    for (int i = 0; i < 8; ++i) _ = Make(90 + i);
+                }
+                public int Read() => Value;
+                public int Combine(Big other) => Value * 100 + other.Value;
+            }
+            public class Ring {
+                public int Value;
+                public Ring? Next;
+                public Ring(int n) => Value = n;
+                public static Ring Make(int n) => new Ring(n);
+                public int Read() => Value;
+            }
+            """, ["Big.Read=read", "Ring.Read=ringValue"], "--library");
+        Main = Build("Graph", """
+            using System;
+            struct Link { public int Weight; public Big? Target; }
+            public static class Graph {
+                static Big? pending;
+                static Ring? head;
+                public static Big Seed() {
+                    var item = Big.Make(42);
+                    pending = item;
+                    return item;
+                }
+                public static Big? StackOnly() {
+                    Link link = default;
+                    link.Target = pending;
+                    pending = null;
+                    Big.Churn();
+                    return link.Target;
+                }
+                static int Pair(Big a, Big b) => a.Value * 100 + b.Value;
+                public static int Args(bool receiver) {
+                    _ = Big.Make(80);
+                    _ = Big.Make(81);
+                    if (receiver)
+                        return Big.Make(11).Combine(new Big(22, true));
+                    return Pair(Big.Make(11), new Big(22, true));
+                }
+                public static int View() {
+                    Span<int> s = Big.Make(31).Data;
+                    Big.Churn();
+                    int sum = 0;
+                    foreach (int item in s) {
+                        sum += item;
+                        if (s.Length == 0) break;
+                        s = default;
+                        Big.Churn();
+                    }
+                    return sum;
+                }
+                public static int ExitScope() {
+                    for (int i = 0; i < 1; ++i) {
+                        switch (i) {
+                            case 0:
+                                Big local = Big.Make(1);
+                                if (Big.Make(2) != null) continue;
+                                return local.Value;
+                        }
+                    }
+                    return Pair(Big.Make(11), new Big(22, true));
+                }
+                public static Ring Cycle() {
+                    var a = new Ring(5);
+                    var b = Ring.Make(6);
+                    a.Next = b;
+                    b.Next = a;
+                    head = a;
+                    return a;
+                }
+                public static Ring? Head() => head;
+                public static void Clear() => head = null;
+                public static Ring Fresh() => Ring.Make(7);
+            }
+            """, ["Graph.Seed=seed", "Graph.StackOnly=stack", "Graph.Args=args", "Graph.View=view",
+                "Graph.ExitScope=exit", "Graph.Cycle=cycle", "Graph.Head=head", "Graph.Clear=clear", "Graph.Fresh=fresh"],
+            "--reference", FilePath("Pool.ref.dll"));
+    }
+
+    // Two pages leave room for exactly three 18,016-byte blocks after the fixed areas.
+    // The fourth allocation must collect, even inside the second argument's constructor.
+    public Runtime Open(int maxPages = 2) => new(Main, [Pool], initialPages: 2, maxPages: maxPages,
+        stackBytes: 4096, hostCapacity: 4, workCapacity: 8);
+}
+
+public class GcTests(HeapModules scripts) : IClassFixture<HeapModules>
+{
+    [Fact]
+    public void ReadAgainAfterGrowth()
+    {
+        using var vm = scripts.Open(maxPages: 3);
+        var first = vm.RootNew();
+        vm.Call("seed", first);
+        uint address = vm.RootGet(first);
+        var before = vm.Read(address, 4);
+        vm.Call("seed", vm.RootNew());
+        vm.Call("seed", vm.RootNew());
+        Assert.ThrowsAny<ArgumentException>(() => vm.Read(2 * 65536, 1));
+        vm.Call("seed", vm.RootNew());
+        Assert.Single(vm.Read(2 * 65536, 1));
+        Assert.Equal(address, vm.RootGet(first));
+        Assert.Equal(before, vm.Read(vm.RootGet(first), 4));
+    }
+
+    [Fact]
+    public void StackLinkAcrossModules()
+    {
+        using var vm = scripts.Open();
+        var slot = vm.RootNew();
+        vm.Call("seed", slot);
+        uint address = vm.RootGet(slot);
+        vm.RootSet(slot, 0);
+        vm.Call("stack", slot);
+        Assert.Equal(address, vm.RootGet(slot));
+        Assert.Equal(42, vm.CallModule("Pool", "read", slot));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void EarlierOperandSurvivesAllocationAndConstructor(int receiver)
+    {
+        using var vm = scripts.Open();
+        Assert.Equal(1122, vm.Call("args", receiver));
+    }
+
+    [Fact]
+    public void ViewAndIterationKeepOwner()
+    {
+        using var vm = scripts.Open();
+        Assert.Equal(63, vm.Call("view"));
+    }
+
+    [Fact]
+    public void ContinueClearsBranchAndConditionRoots()
+    {
+        using var vm = scripts.Open();
+        Assert.Equal(1122, vm.Call("exit"));
+    }
+
+    [Fact]
+    public void StaticRootOwnsCrossModuleCycle()
+    {
+        using var vm = scripts.Open();
+        var slot = vm.RootNew();
+        vm.Call("cycle", slot);
+        uint first = vm.RootGet(slot);
+        vm.RootSet(slot, 0);
+        vm.Collect();
+        vm.Call("fresh", slot);
+        Assert.Equal(first + 32, vm.RootGet(slot));
+        vm.RootSet(slot, 0);
+        vm.Call("head", slot);
+        Assert.Equal(first, vm.RootGet(slot));
+        Assert.Equal(5, vm.CallModule("Pool", "ringValue", slot));
+        vm.RootRelease(slot);
+        vm.Call("clear");
+        vm.Collect();
+        var next = vm.RootNew();
+        vm.Call("fresh", next);
+        Assert.Equal(first, vm.RootGet(next));
+    }
+}

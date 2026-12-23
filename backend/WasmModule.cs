@@ -1,0 +1,263 @@
+using System.Buffers.Binary;
+using System.Text;
+using System.Text.Json;
+using Microsoft.CodeAnalysis;
+
+namespace SynmerScript;
+
+internal sealed partial class WasmModule
+{
+    public Compiler Compiler { get; }
+    readonly Dictionary<INamedTypeSymbol, TypeDefinition> definitions = new(SymbolEqualityComparer.Default);
+    readonly List<TypeDefinition> types = [];
+    readonly Dictionary<IMethodSymbol, VirtualMethod> virtuals = new(SymbolEqualityComparer.Default);
+    readonly Dictionary<string, string> signatures = [];
+    readonly Dictionary<(string Source, string Name), string> globals = [];
+    readonly Dictionary<IMethodSymbol, (string Source, string Name, string Id)> imports = new(SymbolEqualityComparer.Default);
+    readonly Dictionary<string, string> functionExports = [];
+    readonly Dictionary<string, string> links = [];
+    readonly HashSet<string> runtime = [];
+    readonly Dictionary<string, object> entries = [];
+    readonly MemoryStream data = new();
+
+    public WasmModule(Compiler compiler)
+    {
+        Compiler = compiler;
+        foreach (var (type, definition) in compiler.Layouts.ImportedTypes)
+        {
+            definitions.Add(type, definition);
+            bool contract = type.TypeKind == TypeKind.Interface;
+            if (!contract && definition.Class is not { SlotCount: > 0 }) continue;
+            var entries = contract ? definition.InterfaceMethods! : definition.Class!.Methods;
+            int count = contract ? entries.Length : definition.Class!.SlotCount;
+            var methods = entries.ToDictionary(m => m.Method);
+            foreach (var method in type.GetMembers().OfType<IMethodSymbol>())
+            {
+                if (!Virtual(method) || !Compiler.VisibleToDerivedModule(method)) continue;
+                if (!methods.Remove(method.GetDocumentationCommentId()!, out var entry) ||
+                    (uint)entry.Slot >= count || entry.Signature != FunctionEmitter.Signature(method, names: false) ||
+                    contract && (entries[entry.Slot] != entry || entry.Function != null))
+                    throw new CompileException($"Virtual method mismatch for '{method}'.");
+                virtuals.Add(method, entry);
+            }
+            if (contract && methods.Count != 0)
+                throw new CompileException($"Unexpected interface members for '{type}'.");
+        }
+        foreach (var type in compiler.Types) Define(type);
+        data.Write(compiler.Layouts.InitialData);
+    }
+
+    public static bool Virtual(IMethodSymbol method) => method.IsVirtual || method.IsOverride || method.IsAbstract;
+
+    string ExportFunction(string id)
+    {
+        if (!functionExports.TryGetValue(id, out var name))
+            functionExports.Add(id, name = "link_" + functionExports.Count);
+        return name;
+    }
+
+    // The loader needs base classes and implemented interfaces before each implementing class.
+    TypeDefinition Define(INamedTypeSymbol type)
+    {
+        if (definitions.TryGetValue(type, out var known)) return known;
+        ClassInfo? info = null;
+        VirtualMethod[]? interfaceMethods = null;
+        if (type.IsReferenceType && !type.IsStatic)
+        {
+            TypeReference? parent = null;
+            int count = 0;
+            if (Compiler.BaseClass(type) is { } baseType)
+            {
+                var definition = Define(baseType);
+                parent = new(baseType.ContainingAssembly.Name, definition.Id);
+                count = definition.Class!.SlotCount;
+            }
+            var methods = new List<VirtualMethod>();
+            foreach (var method in type.GetMembers().OfType<IMethodSymbol>())
+            {
+                if (!Virtual(method)) continue;
+                int slot = method.OverriddenMethod is { } overridden
+                    ? VirtualEntry(overridden, Compiler.Site(method)).Slot : count++;
+                var entry = new VirtualMethod(method.GetDocumentationCommentId()!, slot,
+                    FunctionEmitter.Signature(method, names: false),
+                    method.IsAbstract ? null : ExportFunction(Compiler.Methods[method]));
+                virtuals.Add(method, entry);
+                methods.Add(entry);
+            }
+            if (type.TypeKind == TypeKind.Interface)
+                interfaceMethods = methods.ToArray();
+            else
+                info = new(parent, type.IsAbstract, count, methods.ToArray(), InterfaceMaps(type));
+        }
+        var result = new TypeDefinition(types.Count + 1,
+            type.ToDisplayString(Layouts.FullName), TypeDefinition.MetadataNameOf(type),
+            type.IsStatic ? "static" : type.TypeKind.ToString().ToLowerInvariant(),
+            type.EnumUnderlyingType?.ToDisplayString(Layouts.FullName), Compiler.Layouts.Types[type], info, interfaceMethods);
+        definitions.Add(type, result);
+        types.Add(result);
+        return result;
+    }
+
+    InterfaceMap[] InterfaceMaps(INamedTypeSymbol type)
+    {
+        if (type.Interfaces.IsEmpty) return [];
+        var site = Compiler.Site(type);
+        var maps = new List<InterfaceMap>();
+        // Relisting a contract can replace its inherited map. Hiding a method alone cannot.
+        var contracts = type.Interfaces.SelectMany(i => i.AllInterfaces.Prepend(i))
+            .Distinct<INamedTypeSymbol>(SymbolEqualityComparer.Default);
+        foreach (var contract in contracts)
+        {
+            var definition = Define(contract);
+            var targets = new InterfaceTarget?[definition.InterfaceMethods!.Length];
+            foreach (var member in contract.GetMembers().OfType<IMethodSymbol>())
+            {
+                if (type.FindImplementationForInterfaceMember(member) is not IMethodSymbol implementation)
+                    throw Compiler.Error(site, $"Missing implementation for '{member}'.");
+                // An inherited explicit implementation is private. Reuse its binding in the base map.
+                if (!implementation.ExplicitInterfaceImplementations.IsEmpty &&
+                    !SymbolEqualityComparer.Default.Equals(implementation.ContainingType, type))
+                    continue;
+                // A virtual implementation follows overrides, including those in future modules.
+                targets[VirtualEntry(member, site).Slot] = Virtual(implementation)
+                    ? new(VirtualEntry(implementation, site).Slot, null)
+                    : new(null, ExportFunction(MethodName(implementation, site)));
+            }
+            maps.Add(new(new(contract.ContainingAssembly.Name, definition.Id), targets));
+        }
+        return maps.ToArray();
+    }
+
+    VirtualMethod VirtualEntry(IMethodSymbol method, SyntaxNode site)
+    {
+        if (!virtuals.TryGetValue(method, out var entry))
+            throw Compiler.Error(site, $"Unsupported virtual method '{method}'.");
+        return entry;
+    }
+
+    public string Call(IMethodSymbol method, SyntaxNode site, string arguments, string? virtualReceiver = null)
+    {
+        if (virtualReceiver == null || !Virtual(method))
+            return $"(call {MethodName(method, site)} {arguments})";
+
+        var entry = VirtualEntry(method, site);
+        int slot = entry.Slot;
+        if (!signatures.TryGetValue(entry.Signature, out var id))
+            signatures.Add(entry.Signature, id = "$sig" + signatures.Count);
+        var start = method.ContainingType.TypeKind == TypeKind.Interface
+            ? $"(call {Runtime("ss_interface")} {virtualReceiver} {TypeId(method.ContainingType)})"
+            : $"(call {Runtime("ss_vtable")} {virtualReceiver})";
+        var index = slot == 0 ? start : $"(i32.add {start} (i32.const {slot}))";
+        return $"(call_indirect (type {id}) {arguments} {index})";
+    }
+
+    public string StaticBase(IAssemblySymbol owner) => Global(owner, "static_base");
+    public string TypeId(INamedTypeSymbol type)
+    {
+        int id = definitions[type].Id;
+        return Global(type.ContainingAssembly, $"type_{id}");
+    }
+
+    static string Escape(string text) => string.Concat(Encoding.UTF8.GetBytes(text).Select(b => $"\\{b:x2}"));
+
+    string Global(IAssemblySymbol owner, string name)
+    {
+        var source = Compiler.References.ContainsKey(owner) ? "synmer:" + owner.Name : "env";
+        if (!globals.TryGetValue((source, name), out var id))
+            globals.Add((source, name), id = "$g" + globals.Count);
+        return $"(global.get {id})";
+    }
+
+    public string MethodName(IMethodSymbol target, SyntaxNode site)
+    {
+        if (Compiler.Methods.TryGetValue(target, out var local)) return local;
+        if (!Compiler.References.TryGetValue(target.ContainingAssembly, out var reference))
+            throw Compiler.Error(site, $"Unsupported method '{target}'.");
+        if (imports.TryGetValue(target, out var import)) return import.Id;
+        if (!reference.Interface.Links.TryGetValue(target.GetDocumentationCommentId()!, out var name))
+            throw Compiler.Error(site, $"Missing script export '{target}'. Build '{reference.Identity.Module}' with --library.");
+        var id = "$import" + imports.Count;
+        imports.Add(target, ("synmer:" + reference.Identity.Module, name, id));
+        return id;
+    }
+
+    public string Runtime(string name)
+    {
+        runtime.Add(name);
+        return "$" + name;
+    }
+
+    static (string Source, string Signature) RuntimeImport(string name) => name switch
+    {
+        "ss_alloc" or "ss_vtable" => ("synmer", "(param i32) (result i32)"),
+        "ss_is" or "ss_interface" => ("synmer", "(param i32 i32) (result i32)"),
+        "ss_push" => ("synmer", "(param i32 i32 i32) (result i32)"),
+        "ss_pop" => ("synmer", "(param i32)"),
+        "ss_root_get" => ("synmer", "(param i64) (result i32)"),
+        "ss_root_set" => ("synmer", "(param i64 i32)"),
+        "sinf" or "cosf" => ("math", "(param f32) (result f32)"),
+        _ => throw new ArgumentException($"Unknown script runtime import '{name}'.")
+    };
+
+    public string FrameMap(List<int> offsets)
+    {
+        if (offsets.Count == 0) return "(i32.const 0)";
+
+        // The runtime reads tables as aligned uint32_t arrays, even after byte-sized statics.
+        long start = (data.Position + 3) & ~3L;
+        data.Position = start;
+        Span<byte> word = stackalloc byte[4];
+        foreach (int offset in offsets)
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(word, offset);
+            data.Write(word);
+        }
+        return $"(i32.add {StaticBase(Compiler.Compilation.Assembly)} (i32.const {start}))";
+    }
+
+    public string Emit(List<string> exports, bool library)
+    {
+        var functions = new StringBuilder();
+        foreach (var (method, id) in Compiler.Methods)
+        {
+            if (method.IsAbstract) continue;
+            functions.AppendLine(new FunctionEmitter(this, method).Emit());
+            if (library && Compiler.VisibleToDerivedModule(method))
+                links.Add(method.GetDocumentationCommentId()!, ExportFunction(id));
+        }
+        foreach (var (id, name) in functionExports)
+            functions.AppendLine($"(export \"{name}\" (func {id}))");
+        functions.AppendLine(BindEntries(exports));
+
+        var module = new StringBuilder("(module\n(import \"env\" \"memory\" (memory 2))\n");
+        if (signatures.Count != 0)
+            module.AppendLine("(import \"env\" \"functions\" (table 0 funcref))");
+        foreach (var (signature, id) in signatures)
+            module.AppendLine($"(type {id} (func {signature}))");
+        foreach (var (key, id) in globals)
+            module.AppendLine($"(import \"{Escape(key.Source)}\" \"{key.Name}\" (global {id} i32))");
+        foreach (var (method, import) in imports)
+            module.AppendLine($"(import \"{Escape(import.Source)}\" \"{Escape(import.Name)}\" (func {import.Id} {FunctionEmitter.Signature(method)}))");
+        foreach (string name in runtime)
+        {
+            var (source, signature) = RuntimeImport(name);
+            module.AppendLine($"(import \"{source}\" \"{name}\" (func ${name} {signature}))");
+        }
+        return module.Append(functions).AppendLine(")").ToString();
+    }
+
+    public byte[] Manifest(byte[] assembly)
+    {
+        return JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            abi = types.Any(t => t.InterfaceMethods != null) || Compiler.References.Values.Any(r => r.Interface.Abi == 3) ? 3 : 2,
+            module = Compiler.Compilation.AssemblyName,
+            referenceSha256 = ScriptReference.Digest(assembly),
+            dependencies = Compiler.References.Values.Select(r => r.Identity),
+            types,
+            statics = Compiler.Layouts.Statics,
+            data = data.ToArray(),
+            links, entries
+        }, ScriptReference.Json);
+    }
+}

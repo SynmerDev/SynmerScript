@@ -1,0 +1,185 @@
+using System.Text;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Operations;
+using static Microsoft.CodeAnalysis.SpecialType;
+
+namespace SynmerScript;
+
+partial class FunctionEmitter
+{
+    string Invoke(IInvocationOperation op)
+    {
+        var target = op.TargetMethod;
+        if (SymbolEqualityComparer.Default.Equals(target.ContainingType, compiler.MathF))
+            return MathIntrinsic(op);
+
+        var setup = new StringBuilder();
+        var receiver = CaptureReceiver(target, op.Instance, setup);
+        var args = Arguments(op.Arguments, setup);
+        return Call(target, op.Syntax, receiver, setup, args, op.IsVirtual);
+    }
+
+    string CaptureReceiver(IMethodSymbol target, IOperation? receiver, StringBuilder setup)
+    {
+        if (receiver == null) return "";
+        var temp = Temp("i32");
+        bool reference = receiver.Type!.IsReferenceType;
+        var value = reference || (!target.IsReadOnly && ReadonlyLocation(receiver))
+            ? Value(receiver) : StorageAddress(receiver);
+        setup.AppendLine($"(local.set {temp} {value})");
+        // Dynamic dispatch checks the captured receiver after argument evaluation.
+        return reference && !WasmModule.Virtual(target) && receiver.Syntax is not BaseExpressionSyntax
+            ? NonNull(Get(temp)) : Get(temp);
+    }
+
+    string Call(IMethodSymbol target, SyntaxNode site, string receiver, StringBuilder setup, string[] args, bool dispatch)
+    {
+        string dest = Aggregate(target.ReturnType) ? Allocate(target.ReturnType).Place : "";
+        setup.Append(module.Call(target, site, $"{receiver} {dest} {string.Join(' ', args)}", dispatch ? receiver : null));
+        return target.ReturnsVoid ? $"(block {setup})" : Block(Representation(target.ReturnType), $"{setup} {dest}");
+    }
+
+    // An override can supply just one accessor. Roslyn binds the property and checks accessibility.
+    static IMethodSymbol Accessor(IPropertySymbol property, bool setter)
+    {
+        while (true)
+        {
+            var method = setter ? property.SetMethod : property.GetMethod;
+            if (method != null) return method;
+            property = property.OverriddenProperty!;
+        }
+    }
+
+    string PropertyGet(IPropertyReferenceOperation op)
+    {
+        var getter = Accessor(op.Property, setter: false);
+        var setup = new StringBuilder();
+        var receiver = CaptureReceiver(getter, op.Instance, setup);
+        return Call(getter, op.Syntax, receiver, setup, [], op.Instance?.Syntax is not BaseExpressionSyntax);
+    }
+
+    string PropertySet(IPropertyReferenceOperation property, IOperation op, IOperation? rhs)
+    {
+        var setter = Accessor(property.Property, setter: true);
+        bool dispatch = property.Instance?.Syntax is not BaseExpressionSyntax;
+        var setup = new StringBuilder();
+        var receiver = CaptureReceiver(setter, property.Instance, setup);
+        var type = property.Property.Type;
+        var value = Temp(Representation(type));
+        var slot = new Slot(type, value, Local: true);
+        if (op is not ISimpleAssignmentOperation)
+        {
+            var getter = Accessor(property.Property, setter: false);
+            var read = Call(getter, property.Syntax, receiver, new(), [], dispatch);
+            setup.AppendLine(Store(slot, read));
+        }
+        var result = Temp(Representation(type));
+        setup.AppendLine($"(local.set {result} {Update(slot, op, rhs)})");
+        // A setter can mutate its by-value parameter. Keep the assignment result separate.
+        var argument = Aggregate(type) ? ReadAddress(type, Get(value)) : Get(value);
+        setup.AppendLine(module.Call(setter, property.Syntax, $"{receiver} {argument}", dispatch ? receiver : null));
+        return Block(Representation(type), $"{setup} {Get(result)}");
+    }
+
+    bool ReadonlyLocation(IOperation op) => op switch
+    {
+        IParameterReferenceOperation p => p.Parameter.RefKind == RefKind.In,
+        IInstanceReferenceOperation => method.IsReadOnly,
+        IFieldReferenceOperation f => (f.Field.IsReadOnly && method.MethodKind != MethodKind.Constructor) ||
+            f.Instance is { Type.IsValueType: true } receiver && ReadonlyLocation(receiver),
+        IPropertyReferenceOperation p => p.Property.ReturnsByRefReadonly,
+        IInlineArrayAccessOperation index => ReadonlyLocation(index.Instance),
+        _ => false
+    };
+
+    string MathIntrinsic(IInvocationOperation op)
+    {
+        var m = op.TargetMethod;
+        if (m.IsStatic && m.Parameters.Length == 1 && m.ReturnType.SpecialType == System_Single &&
+            m.Parameters[0].Type.SpecialType == System_Single)
+        {
+            string? code = m.Name switch
+            {
+                "Sqrt" => "sqrt", "Abs" => "abs", "Floor" => "floor", "Ceiling" => "ceil",
+                "Truncate" => "trunc", "Round" => "nearest", _ => null
+            };
+            if (code != null) return $"(f32.{code} {Value(op.Arguments[0].Value)})";
+            if (m.Name is "Sin" or "Cos")
+                return $"(call {module.Runtime(m.Name == "Sin" ? "sinf" : "cosf")} {Value(op.Arguments[0].Value)})";
+        }
+        throw Error(op.Syntax, $"Unsupported method '{m}'.");
+    }
+
+    string[] Arguments(IReadOnlyList<IArgumentOperation> arguments, StringBuilder setup)
+    {
+        // IOperation lists arguments in evaluation order, including implicit default arguments.
+        var args = new string[arguments.Count];
+        foreach (var arg in arguments)
+        {
+            var parameter = arg.Parameter!;
+            bool byRef = parameter.RefKind != RefKind.None;
+            var value = byRef ? ArgumentAddress(arg.Value) : Value(arg.Value);
+            var temp = Temp(byRef ? "i32" : Representation(parameter.Type));
+            setup.AppendLine($"(local.set {temp} {value})");
+            args[parameter.Ordinal] = Get(temp);
+        }
+        return args;
+    }
+
+    string ArgumentAddress(IOperation value)
+    {
+        if (value is IDeclarationExpressionOperation declaration)
+        {
+            value = declaration.Expression;
+            if (value is ILocalReferenceOperation local)
+                Declare(local.Local, value.Syntax, null);
+        }
+        if (value is IDiscardOperation) return Allocate(value.Type!).Place;
+        if (IsLocation(value) && !value.ConstantValue.HasValue)
+            return Location(value).Place;
+        return TemporaryAddress(value.Type!, Value(value));
+    }
+
+    // An implicit in argument may be an rvalue. Its storage lasts through the call.
+    string TemporaryAddress(ITypeSymbol type, string value)
+    {
+        if (Aggregate(type)) return value;
+        var slot = Allocate(type);
+        return Block("i32", $"{Store(slot, value)} {slot.Place}");
+    }
+
+    string Create(IObjectCreationOperation op)
+    {
+        var type = (INamedTypeSymbol)op.Type!;
+        if (Scalar(type) != None) return Default(type);
+        if (compiler.IsView(type)) throw Error(op.Syntax, "Construct views from inline arrays.");
+        var setup = new StringBuilder();
+        var args = Arguments(op.Arguments, setup);
+        var temp = Temp("i32");
+        var receiver = Get(temp);
+        var storage = type.IsReferenceType
+            ? Protect(type, $"(call {module.Runtime("ss_alloc")} {module.TypeId(type)})")
+            : Default(type);
+        setup.AppendLine($"(local.set {temp} {storage})");
+        if (op.Constructor != null && (type.IsReferenceType || args.Length != 0))
+        {
+            var constructor = module.MethodName(op.Constructor, op.Syntax);
+            setup.AppendLine($"(call {constructor} {receiver} {string.Join(' ', args)})");
+        }
+
+        if (op.Initializer != null)
+        {
+            var outer = initializerReceiver;
+            initializerReceiver = receiver;
+            foreach (var assignment in op.Initializer.Initializers)
+            {
+                if (assignment is not ISimpleAssignmentOperation init)
+                    throw Error(assignment.Syntax, "Expected a field or property assignment in object initializer.");
+                setup.AppendLine($"(drop {Assign(init, init.Target, init.Value)})");
+            }
+            initializerReceiver = outer;
+        }
+        return Block("i32", $"{setup} {receiver}");
+    }
+}

@@ -1,0 +1,47 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Wasmtime" Version="34.0.2" />
+    <Content Include="synmer.wasm" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Import Project="../build/Tools.targets" />
+  <Target Name="ResolveWasmCompiler">
+    <PropertyGroup>
+      <LocalZig>$(ToolsDir)/$(Zig)/zig.exe</LocalZig>
+      <WasmCompiler Condition="'$(WasmCompiler)' == '' and '$(OS)' == 'Windows_NT' and Exists('$(LocalZig)')">$(LocalZig)</WasmCompiler>
+      <FindTool Condition="'$(OS)' == 'Windows_NT'">where /q</FindTool>
+      <FindTool Condition="'$(OS)' != 'Windows_NT'">command -v</FindTool>
+    </PropertyGroup>
+    <Exec Condition="'$(WasmCompiler)' == ''" Command="$(FindTool) zig" IgnoreExitCode="true" StandardOutputImportance="low">
+      <Output TaskParameter="ExitCode" PropertyName="FindZigExitCode" />
+    </Exec>
+    <Exec Condition="'$(WasmCompiler)' == '' and '$(FindZigExitCode)' != '0'"
+          Command="$(FindTool) clang &amp;&amp; $(FindTool) wasm-ld" IgnoreExitCode="true" StandardOutputImportance="low">
+      <Output TaskParameter="ExitCode" PropertyName="FindClangExitCode" />
+    </Exec>
+    <PropertyGroup>
+      <WasmCompiler Condition="'$(FindZigExitCode)' == '0'">zig</WasmCompiler>
+      <WasmCompiler Condition="'$(FindClangExitCode)' == '0'">clang</WasmCompiler>
+      <WasmTarget>--target=wasm32-unknown-unknown</WasmTarget>
+      <WasmTarget Condition="$([System.IO.Path]::GetFileNameWithoutExtension('$(WasmCompiler)')) == 'zig'">cc -target wasm32-freestanding</WasmTarget>
+    </PropertyGroup>
+    <Error Condition="'$(WasmCompiler)' == ''" Text="Install Zig or Clang with wasm-ld, set -p:WasmCompiler=path, or run dotnet build -t:Bootstrap at the repository root on Windows x64." />
+    <ItemGroup>
+      <CompilerFile Include="$(WasmCompiler)" Condition="Exists('$(WasmCompiler)')" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(BaseIntermediateOutputPath)wasm-compiler" Lines="$(WasmCompiler)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+  </Target>
+  <Target Name="BuildRuntime" BeforeTargets="PrepareForBuild" DependsOnTargets="ResolveWasmCompiler"
+          Condition="'$(DesignTimeBuild)' != 'true'"
+          Inputs="synmer.c;$(MSBuildProjectFullPath);$(BaseIntermediateOutputPath)wasm-compiler;@(CompilerFile)" Outputs="synmer.wasm">
+    <Exec Command="&quot;$(WasmCompiler)&quot; $(WasmTarget) -O2 -std=c11 -Wall -Wextra -Werror -nostdlib -ffreestanding -mbulk-memory -Wl,--no-entry,--import-memory,-z,stack-size=65536,--strip-all synmer.c -o synmer.wasm" />
+  </Target>
+  <Target Name="CleanRuntime" AfterTargets="Clean">
+    <Delete Files="synmer.wasm;$(BaseIntermediateOutputPath)wasm-compiler" />
+  </Target>
+</Project>

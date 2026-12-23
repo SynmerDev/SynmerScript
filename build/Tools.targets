@@ -1,0 +1,28 @@
+<Project>
+  <PropertyGroup>
+    <ToolsDir>$([MSBuild]::NormalizePath('$(MSBuildThisFileDirectory)', '..', '.tools'))</ToolsDir>
+    <Binaryen>binaryen-version_123</Binaryen>
+    <Zig>zig-windows-x86_64-0.13.0</Zig>
+  </PropertyGroup>
+  <Target Name="Bootstrap">
+    <Error Condition="'$(NETCoreSdkRuntimeIdentifier)' != 'win-x64'"
+           Text="Bootstrap supports Windows x64. Install wasm-opt and Zig or Clang with wasm-ld on PATH." />
+    <CallTarget Targets="InstallBinaryen;InstallZig" />
+  </Target>
+  <Target Name="InstallBinaryen" Condition="!Exists('$(ToolsDir)/$(Binaryen)/bin/wasm-opt.exe')">
+    <DownloadFile SourceUrl="https://github.com/WebAssembly/binaryen/releases/download/version_123/$(Binaryen)-x86_64-windows.tar.gz"
+                  DestinationFolder="$(ToolsDir)" DestinationFileName="binaryen.tar.gz" />
+    <VerifyFileHash File="$(ToolsDir)/binaryen.tar.gz" Algorithm="SHA256"
+                    Hash="7b3568424a0f871a52865d5c78177db646b1832a8c487321e27703103f936880" />
+    <Exec Command="tar.exe -xf binaryen.tar.gz $(Binaryen)/bin/wasm-opt.exe" WorkingDirectory="$(ToolsDir)" />
+    <Delete Files="$(ToolsDir)/binaryen.tar.gz" />
+  </Target>
+  <Target Name="InstallZig" Condition="!Exists('$(ToolsDir)/$(Zig)/zig.exe')">
+    <DownloadFile SourceUrl="https://ziglang.org/download/0.13.0/$(Zig).zip"
+                  DestinationFolder="$(ToolsDir)" DestinationFileName="zig.zip" />
+    <VerifyFileHash File="$(ToolsDir)/zig.zip" Algorithm="SHA256"
+                    Hash="d859994725ef9402381e557c60bb57497215682e355204d754ee3df75ee3c158" />
+    <Unzip SourceFiles="$(ToolsDir)/zig.zip" DestinationFolder="$(ToolsDir)" />
+    <Delete Files="$(ToolsDir)/zig.zip" />
+  </Target>
+</Project>

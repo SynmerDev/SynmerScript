@@ -1,0 +1,217 @@
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Emit;
+using Microsoft.CodeAnalysis.Operations;
+
+namespace SynmerScript;
+
+internal sealed class CompileException(string message) : Exception(message);
+
+internal sealed class Compiler
+{
+    public CSharpCompilation Compilation { get; }
+    public List<INamedTypeSymbol> Types { get; } = [];
+    public Dictionary<IMethodSymbol, string> Methods { get; } = new(SymbolEqualityComparer.Default);
+    public Layouts Layouts { get; }
+    public Dictionary<IAssemblySymbol, ScriptReference> References { get; } = new(SymbolEqualityComparer.Default);
+    public INamedTypeSymbol? MathF { get; }
+
+    readonly Dictionary<SyntaxTree, SemanticModel> models = [];
+    readonly INamedTypeSymbol? span;
+    readonly INamedTypeSymbol? readOnlySpan;
+
+    public Compiler(string name, IEnumerable<string> files, IReadOnlyList<ScriptReference> references)
+    {
+        var options = new CSharpParseOptions(LanguageVersion.CSharp12);
+        var trees = files.Select(path => CSharpSyntaxTree.ParseText(File.ReadAllText(path), options, path));
+        var core = MetadataReference.CreateFromFile(Path.Combine(AppContext.BaseDirectory, "refs", "System.Runtime.dll"));
+        var memory = MetadataReference.CreateFromFile(Path.Combine(AppContext.BaseDirectory, "refs", "System.Memory.dll"));
+        string[] nullability = ["CS8600", "CS8601", "CS8602", "CS8603", "CS8604", "CS8618", "CS8625"];
+        Compilation = CSharpCompilation.Create(name, trees, [core, memory, .. references.Select(r => r.Assembly)],
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary,
+                nullableContextOptions: NullableContextOptions.Enable, deterministic: true,
+                specificDiagnosticOptions: nullability.ToDictionary(id => id, _ => ReportDiagnostic.Error)));
+        CheckDiagnostics(Compilation.GetDiagnostics());
+        var modules = new Dictionary<string, Dependency>(StringComparer.OrdinalIgnoreCase);
+        foreach (var reference in references)
+        {
+            var id = reference.Identity;
+            if (Compilation.GetAssemblyOrModuleSymbol(reference.Assembly) is not IAssemblySymbol assembly ||
+                assembly.Name != id.Module || name.Equals(id.Module, StringComparison.OrdinalIgnoreCase) ||
+                !modules.TryAdd(id.Module, id))
+                throw new CompileException($"Invalid or duplicate module '{id.Module}'.");
+            References.Add(assembly, reference);
+        }
+        foreach (var dependency in references.SelectMany(r => r.Interface.Dependencies))
+            if (modules.GetValueOrDefault(dependency.Module) != dependency)
+                throw new CompileException($"Missing or mismatched --reference for '{dependency.Module}'.");
+        var system = (IAssemblySymbol)Compilation.GetAssemblyOrModuleSymbol(core)!;
+        MathF = system.GetTypeByMetadataName("System.MathF");
+        span = system.GetTypeByMetadataName("System.Span`1");
+        readOnlySpan = system.GetTypeByMetadataName("System.ReadOnlySpan`1");
+
+        var constants = new List<IOperation>();
+        foreach (var tree in Compilation.SyntaxTrees)
+        {
+            var model = Compilation.GetSemanticModel(tree);
+            models.Add(tree, model);
+            var root = tree.GetCompilationUnitRoot();
+            if ((model.GetNullableContext(0) & NullableContext.Enabled) != NullableContext.Enabled)
+                throw Error(root, "All script files must enable nullable analysis.");
+            foreach (var trivia in root.DescendantTrivia())
+                if (trivia.IsDirective && trivia.GetStructure() is NullableDirectiveTriviaSyntax or PragmaWarningDirectiveTriviaSyntax)
+                    throw Error(trivia.GetStructure()!, "Scripts cannot override compiler diagnostics or nullability.");
+            foreach (var node in root.DescendantNodes())
+            {
+                switch (node)
+                {
+                    case BaseTypeDeclarationSyntax type:
+                        if (type is not (ClassDeclarationSyntax or StructDeclarationSyntax or EnumDeclarationSyntax or InterfaceDeclarationSyntax)
+                            || type is TypeDeclarationSyntax { ParameterList: not null }
+                            || type.Modifiers.Any(SyntaxKind.PartialKeyword) || type.Modifiers.Any(SyntaxKind.FileKeyword))
+                            throw Error(type, "Expected a single class, struct, enum or interface declaration.");
+                        var symbol = model.GetDeclaredSymbol(type)!;
+                        if (symbol.IsGenericType || symbol.IsRefLikeType)
+                            throw Error(type, "Generics and ref structs are unsupported.");
+                        if (symbol.IsValueType && !symbol.Interfaces.IsEmpty)
+                            throw Error(type, "Only classes can implement interfaces. Struct boxing is unsupported.");
+                        Types.Add(symbol);
+                        break;
+                    case AttributeSyntax attr:
+                        var attribute = model.GetSymbolInfo(attr).Symbol?.ContainingType;
+                        if (attr.Parent?.Parent is not StructDeclarationSyntax ||
+                            attribute?.SpecialType != SpecialType.System_Runtime_CompilerServices_InlineArrayAttribute)
+                            throw Error(attr, "Only the InlineArray attribute on structs is supported.");
+                        var inline = (IAttributeOperation)model.GetOperation(attr)!;
+                        constants.Add(((IObjectCreationOperation)inline.Operation).Arguments[0].Value);
+                        break;
+                    case EqualsValueClauseSyntax { Parent: ParameterSyntax or EnumMemberDeclarationSyntax } value:
+                        constants.Add(((ISymbolInitializerOperation)model.GetOperation(value)!).Value);
+                        break;
+                    case EqualsValueClauseSyntax { Parent: VariableDeclaratorSyntax
+                        { Parent.Parent: FieldDeclarationSyntax field } } value
+                        when field.Modifiers.Any(SyntaxKind.StaticKeyword) || field.Modifiers.Any(SyntaxKind.ConstKeyword):
+                        constants.Add(((IFieldInitializerOperation)model.GetOperation(value)!).Value);
+                        break;
+                    case PropertyDeclarationSyntax property:
+                        if (property.Initializer != null || property.AccessorList?.Accessors.Any(a =>
+                            a.IsKind(SyntaxKind.InitAccessorDeclaration) || a.Body == null && a.ExpressionBody == null &&
+                            property.Parent is not InterfaceDeclarationSyntax && !property.Modifiers.Any(SyntaxKind.AbstractKeyword)) == true)
+                            throw Error(property, "Properties require explicit get or set bodies.");
+                        break;
+                    case MemberDeclarationSyntax member when member is not (BaseNamespaceDeclarationSyntax or
+                        FieldDeclarationSyntax or EnumMemberDeclarationSyntax or MethodDeclarationSyntax or ConstructorDeclarationSyntax):
+                    case ConstructorInitializerSyntax { Parent.Parent: StructDeclarationSyntax }:
+                    case LocalFunctionStatementSyntax or AnonymousFunctionExpressionSyntax:
+                        throw Error(node, $"Unsupported declaration or expression '{node.Kind()}'.");
+                    case PostfixUnaryExpressionSyntax post when post.IsKind(SyntaxKind.SuppressNullableWarningExpression):
+                        throw Error(node, "Null-forgiving expressions are forbidden.");
+                }
+            }
+        }
+        Layouts = new Layouts(this);
+        foreach (var value in constants) Constants.Check(this, value);
+        foreach (var type in Types)
+        {
+            foreach (var contract in type.Interfaces)
+                if (!Layouts.Types.ContainsKey(contract))
+                    throw Error(Site(type), $"Unsupported interface '{contract}'.");
+            foreach (var member in type.GetMembers())
+            {
+                if (type.TypeKind == TypeKind.Interface && member is not INamedTypeSymbol &&
+                    (member.IsStatic || !member.IsAbstract || member.DeclaredAccessibility != Accessibility.Public))
+                    throw Error(Site(member), "Interfaces support only public abstract instance methods and properties.");
+                if (member is IFieldSymbol { IsVolatile: true })
+                    throw Error(Site(member), "Volatile fields are unsupported.");
+                if (member is IFieldSymbol { IsConst: true } constant)
+                    RequireType(constant.Type, Site(constant));
+                if (member is not IMethodSymbol method || type.TypeKind == TypeKind.Enum) continue;
+                if (method.IsImplicitlyDeclared && (method.MethodKind == MethodKind.StaticConstructor || type.IsValueType))
+                    continue;
+                if (method.MethodKind is not (MethodKind.Ordinary or MethodKind.ExplicitInterfaceImplementation or
+                    MethodKind.Constructor or MethodKind.PropertyGet or MethodKind.PropertySet) ||
+                    method.IsGenericMethod || method.IsAsync || method.IsExtern ||
+                    method.IsOverride && method.OverriddenMethod?.ContainingType.SpecialType != SpecialType.None ||
+                    method.IsVararg || method.IsExtensionMethod || method.RefKind != RefKind.None ||
+                    method.IsPartialDefinition || method.PartialDefinitionPart != null ||
+                    method.MethodKind == MethodKind.Constructor && type.IsValueType && method.Parameters.IsEmpty)
+                    throw Error(Site(method), $"Unsupported method declaration '{method}'.");
+                if (!method.ReturnsVoid) RequireType(method.ReturnType, Site(method));
+                foreach (var p in method.Parameters)
+                {
+                    RequireType(p.Type, Site(p), allowView: p.RefKind == RefKind.None);
+                    if (p.IsParams || p.RefKind == RefKind.RefReadOnlyParameter ||
+                        (p.RefKind != RefKind.None && !p.Type.IsValueType))
+                        throw Error(Site(p), "Only synchronous ref/in/out value parameters are supported.");
+                }
+                Methods.Add(method, "$f" + Methods.Count);
+            }
+        }
+    }
+
+    public SemanticModel Model(SyntaxNode site) => models[site.SyntaxTree];
+
+    public static INamedTypeSymbol? BaseClass(INamedTypeSymbol type) =>
+        type.TypeKind == TypeKind.Class && type.BaseType?.SpecialType != SpecialType.System_Object
+            ? type.BaseType : null;
+
+    public static bool VisibleToDerivedModule(ISymbol member) => member.DeclaredAccessibility is
+        Accessibility.Public or Accessibility.Protected or Accessibility.ProtectedOrInternal;
+
+    public bool IsView(ITypeSymbol? type) => type is INamedTypeSymbol named &&
+        (SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, span) ||
+         SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, readOnlySpan));
+
+    public void RequireType(ITypeSymbol type, SyntaxNode site, bool allowView = false)
+    {
+        if (Scalar(type) != SpecialType.None && (type.TypeKind != TypeKind.Enum ||
+            Layouts.Types.ContainsKey((INamedTypeSymbol)type))) return;
+        if (type is INamedTypeSymbol { IsStatic: false } named && Layouts.Types.ContainsKey(named)) return;
+        if (allowView && IsView(type))
+        {
+            var element = ((INamedTypeSymbol)type).TypeArguments[0];
+            RequireType(element, site);
+            if (Layouts.ReferencesOf(element).Count == 0) return;
+        }
+        throw Error(site, $"Unsupported script type '{type}'.");
+    }
+
+    public byte[] ReferenceAssembly()
+    {
+        using var output = new MemoryStream();
+        var result = Compilation.Emit(output, options: new EmitOptions(metadataOnly: true, includePrivateMembers: false));
+        CheckDiagnostics(result.Diagnostics);
+        return output.ToArray();
+    }
+
+    static void CheckDiagnostics(IEnumerable<Diagnostic> diagnostics)
+    {
+        var errors = diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error).ToArray();
+        if (errors.Length > 0)
+            throw new CompileException(string.Join(Environment.NewLine, errors.Select(d => d.ToString())));
+    }
+
+    public static SyntaxNode Site(ISymbol symbol) => symbol.IsImplicitlyDeclared
+        ? Site(symbol.ContainingType) : symbol.DeclaringSyntaxReferences[0].GetSyntax();
+
+    public static Exception Error(SyntaxNode site, string message)
+    {
+        var location = site.GetLocation().GetLineSpan();
+        var pos = location.StartLinePosition;
+        return new CompileException($"{location.Path}({pos.Line + 1},{pos.Character + 1}): error SS0001: {message}");
+    }
+
+    public static SpecialType Scalar(ITypeSymbol type)
+    {
+        if (type is INamedTypeSymbol { EnumUnderlyingType: { } underlying }) type = underlying;
+        return type.SpecialType switch
+        {
+            SpecialType.System_Boolean or SpecialType.System_Byte or SpecialType.System_SByte or
+            SpecialType.System_Int16 or SpecialType.System_UInt16 or SpecialType.System_Int32 or
+            SpecialType.System_UInt32 or SpecialType.System_Int64 or SpecialType.System_UInt64 or
+            SpecialType.System_Single or SpecialType.System_Double => type.SpecialType,
+            _ => SpecialType.None
+        };
+    }
+}

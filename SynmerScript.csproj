@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="frontend/**/*.cs;backend/**/*.cs" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.14.0" />
+    <ProjectReference Include="runtime/SynmerScript.Host.csproj" ReferenceOutputAssembly="false" Private="false" />
+  </ItemGroup>
+  <Import Project="build/Tools.targets" />
+  <Target Name="BuildRuntime">
+    <MSBuild Projects="runtime/SynmerScript.Host.csproj" Targets="BuildRuntime" />
+    <Copy Condition="'$(RuntimeOutputPath)' != ''" SourceFiles="runtime/synmer.wasm"
+          DestinationFiles="$(RuntimeOutputPath)" SkipUnchangedFiles="true" />
+  </Target>
+  <Target Name="CopyScriptReferences" AfterTargets="CopyFilesToOutputDirectory">
+    <ItemGroup>
+      <ScriptReference Include="@(ReferencePath)" Condition="'%(FileName)' == 'System.Runtime' or '%(FileName)' == 'System.Memory'" />
+    </ItemGroup>
+    <Copy SourceFiles="@(ScriptReference)" DestinationFolder="$(TargetDir)refs" SkipUnchangedFiles="true" />
+    <ItemGroup>
+      <FileWrites Include="@(ScriptReference->'$(TargetDir)refs/%(Filename)%(Extension)')" />
+    </ItemGroup>
+  </Target>
+</Project>
