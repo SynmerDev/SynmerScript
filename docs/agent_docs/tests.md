@@ -18,7 +18,7 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Executi
 
 | 结果 | 判定方式 |
 |---|---|
-| 编译拒绝 | 编译器退出码为 1。检查 Roslyn 的 `CSxxxx` 或子集错误的具体原因。`RejectsSource` 还核对子集诊断的路径、行列、`SS0001` 及没有生成 Wasm |
+| 编译拒绝 | 编译器退出码为 1。检查 Roslyn 的 `CSxxxx` 或子集错误的具体原因。`ChecksSource` 还核对子集诊断的路径、行列、`SS0001` 及没有生成 Wasm |
 | 编译成功 | 检查产物、清单或 Wasm 执行结果。结构断言读取优化前的 WAT。脚本优化开关与 .NET 的 Debug、Release 配置独立 |
 | 加载失败 | 在 `Runtime` 构造期间检查异常类型和对应的失败原因 |
 | 宿主参数错误 | 检查 `ArgumentException`，随后在同一实例上成功调用有效入口 |
@@ -32,6 +32,7 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Executi
 |---|---|
 | FE-109、BE-301 | `SpecializeTypesAndInferredMethods` 覆盖嵌套类型实参、结构体复制、泛型类中的泛型方法、虚调用、类型推断、ref 交换和 new 约束。`ConstraintsDefaultsAndRecursiveCalls` 覆盖接口约束、默认值和同实参递归 |
 | FE-109、BE-106 | `RejectInvalidSpecialization` 检查约束、无效实例、发布参数和扩大类型的递归。前端拒绝用例见 FE-109 |
+| FE-316、FE-406、FE-407、BE-315、BE-502 | `ExtensionsAndIndexersAcrossModules` 在预实例化和源码发布两种模式下分别开关优化，验证泛型扩展方法推断、按引用修改、只读借用，以及库中通过接口对派生类虚索引器执行复合赋值 |
 | BE-501、BE-502 | `ClosedExportsWithoutSources`、`PublicSignaturesExportClosedTypes` 验证预实例化、签名自动导出及缺源码诊断。`SourcePackageAndBinaryExportsCanCoexist` 核对二进制优先和源码摘要。`PublishedBodyUsesOriginalPrivateState` 验证源码实例化保持原始字段归属。`OverrideThroughNonGenericLibraryBase` 检查经非泛型中间类和接口继承的封闭泛型槽位 |
 | RT-209、RT-312 | `SiblingsShareIdentityDispatchAndStaticRoots` 验证兄弟模块的类型判断、接口派发、派生类重写、静态计数、不同模块同名实参的隔离与 GC 保活。[LoaderTests.cs](../../tests/LoaderTests.cs) 的 `ConflictingGenericInstance` 拒绝摘要、布局和静态区冲突 |
 
@@ -41,24 +42,24 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Executi
 
 实现见 [Compiler.cs](../../frontend/Compiler.cs)、[Constants.cs](../../frontend/Constants.cs) 和 [Program.cs](../../frontend/Program.cs)。方法体中的部分限制由[表达式](../../backend/Expressions.cs)、[调用](../../backend/Calls.cs)、[语句](../../backend/Statements.cs)和[存储](../../backend/Storage.cs)生成阶段检查。
 
-主用例见 [FrontendTests.cs](../../tests/FrontendTests.cs)。下表的“拒绝”对应 `RejectsSource` 中以该编号开头的参数行。继承、虚调用与类型转换见 [InheritanceTests.cs](../../tests/InheritanceTests.cs)。接口声明、派发和转换见 [InterfaceTests.cs](../../tests/InterfaceTests.cs)。正常执行还涉及 [ExecutionTests.cs](../../tests/ExecutionTests.cs)、[NumericTests.cs](../../tests/NumericTests.cs) 和 [HostTests.cs](../../tests/HostTests.cs)。
+主用例见 [FrontendTests.cs](../../tests/FrontendTests.cs)。`ChecksSource` 中按编号列出脚本和预期诊断，`null` 表示预期编译成功。继承、虚调用与类型转换见 [InheritanceTests.cs](../../tests/InheritanceTests.cs)。接口声明、派发和转换见 [InterfaceTests.cs](../../tests/InterfaceTests.cs)。正常执行还涉及 [ExecutionTests.cs](../../tests/ExecutionTests.cs)、[NumericTests.cs](../../tests/NumericTests.cs) 和 [HostTests.cs](../../tests/HostTests.cs)。
 
 | 契约 | 用例及验证点 |
 |---|---|
 | FE-101、FE-102、FE-103、FE-107 | `MultipleFilesShareNamesAndConstants` 跨文件绑定两种命名空间、全局导入、静态导入、别名与嵌套枚举，条件编译选中结果 11。未导出的公开方法不能调用。拒绝覆盖两种诊断指令 |
 | FE-104、FE-105、FE-106、FE-108、FE-109 | 拒绝顶级语句、partial、file、Flags、泛型虚方法、泛型接口方法、变体与不满足约束的类型。`ModuleTests.InvalidCompilerOptions` 拒绝传入项目文件。`StaticBytesAndArrayStride` 接受内联数组特性 |
 | FE-201、FE-202、FE-205、FE-206 | `IntegerResults`、`FloatingPointAndMath`、`MultipleFilesShareNamesAndConstants`、`CallsAndCopies` 验证标量、枚举、类型推断、两种 default 及命名常量。拒绝未赋值局部量和含禁用运算的常量 |
-| FE-203、FE-204、FE-208、FE-209、FE-210、FE-211、FE-212 | 拒绝 char、decimal、两种本机整数、字符串、nameof、可空值、空值抑制与合并、元组、object、装箱比较和 sizeof |
+| FE-203、FE-204、FE-208、FE-209、FE-210、FE-211、FE-212 | 接受 `??` 和 `sizeof(int)`。拒绝 `sizeof(decimal)`、char、decimal、两种本机整数、字符串、nameof、可空值类型、空值抑制、元组、object 和装箱比较 |
 | FE-207、FE-213、FE-214 | `CallsAndCopies` 检查引用身份，`MultipleFilesShareNamesAndConstants` 检查别名。拒绝同布局异名结构体的隐式赋值，逐项验证 CS8600、CS8601、CS8602、CS8603、CS8604、CS8618、CS8625 |
-| FE-301、FE-302、FE-305、FE-307、FE-308、FE-310、FE-311、FE-313、FE-314、FE-315 | `CallsAndCopies` 验证密封类、只读结构体、构造顺序、必填字段、显式访问器和标量 new()。`InvalidObjectsTrap` 的 uninitialized 行展示宿主直接构造后读取未初始化引用的后果。拒绝覆盖结构体字段初值、只读赋值、漏填 required、自定义无参结构体构造器、目标类型推断的类构造、嵌套成员初始化、自动属性和 init |
+| FE-301、FE-302、FE-305、FE-307、FE-308、FE-310、FE-311、FE-313、FE-314、FE-315 | `CallsAndCopies` 验证密封类、只读结构体、构造顺序、必填字段、显式访问器和标量 new()。`InvalidObjectsTrap` 的 uninitialized 行展示宿主直接构造后读取未初始化引用的后果。接受结构体字段初值、自定义无参结构体构造器、目标类型推断的类构造和显式 init。拒绝结构体带字段初值却缺少实例构造器、在普通方法中写入 `init` 属性、只读赋值、漏填 required、嵌套成员初始化和自动属性 |
 | FE-303、FE-312、FE-315 | `ConstructionAndSlots` 验证先声明派生类、`this` 与 `base` 链、字段初值执行次数、构造期间的动态派发和 `new virtual`。`SynthesizedConstructorSelectsAccessibleBase` 验证隐式基类调用的可见性及可选 `in` 参数。`InheritedAccessorsAndTypedCalls` 验证隐藏字段和仅重写 getter 时的继承 setter |
-| FE-303、FE-304、FE-309、FE-312、FE-316、FE-317 | 拒绝继承密封类或框架类、未实现抽象成员、重写密封方法或 `object` 成员、record struct、ref struct、volatile、主构造器、递归构造器、静态构造器、索引器、自定义加法和终结器 |
-| FE-207、FE-215、FE-318、FE-511 | `MultipleInterfacesAndExplicitMembers` 覆盖菱形继承、重载、显式方法和属性。`HiddenAndReimplementedMembers` 区分成员隐藏、重新实现和重写。`InterfaceCastsAndReferenceIdentity` 检查空接口、判空、接口间转换、声明模式、对象身份和强制转换失败。拒绝缺少实现、默认实现、静态抽象方法、`init`、结构体实现及框架接口 |
+| FE-303、FE-304、FE-309、FE-312、FE-316、FE-317 | 接受表达式体索引器。拒绝引用返回索引器、继承密封类或框架类、未实现抽象成员、重写密封方法或 `object` 成员、record struct、ref struct、volatile、主构造器、递归构造器、静态构造器、自定义加法和终结器 |
+| FE-207、FE-215、FE-318、FE-511 | `MultipleInterfacesAndExplicitMembers` 覆盖菱形继承、重载、显式方法和属性。`HiddenAndReimplementedMembers` 区分成员隐藏、重新实现和重写。`InterfaceCastsAndReferenceIdentity` 检查空接口、判空、接口间转换、声明模式、对象身份和强制转换失败。接受接口上的 `init`，拒绝缺少实现、默认实现、静态抽象方法、结构体实现及框架接口 |
 | FE-401、FE-402、FE-403、FE-404、FE-405 | `CallsAndCopies` 验证递归、重载、命名与默认实参、值副本、同址 ref、in 右值、out 声明和丢弃槽。`ViewsAndBounds` 接受 scoped 按值视图。拒绝 ref 类引用和 scoped ref 视图 |
-| FE-406、FE-407、FE-408、FE-409、FE-410 | 拒绝 ref 局部与返回、局部函数、Lambda、变长参数和 async |
+| FE-406、FE-407、FE-408、FE-409、FE-410 | 拒绝 `ref readonly` 类引用参数、ref 局部与返回、局部函数、Lambda、变长参数和 async |
 | FE-501、FE-502、FE-503、FE-504、FE-505、FE-506 | `CallsAndCopies`、`ViewsAndBounds`、`BranchesAndLoops` 及数值测试覆盖赋值、自增、移位、短路、受检运算和转换。拒绝浮点取余、常量溢出及未受检的动态浮点转整数 |
-| FE-507、FE-508、FE-509、FE-510、FE-514 | `BranchesAndLoops` 验证循环、跳转、多标签、无匹配及空语句。`ViewsAndBounds` 验证只读视图遍历。拒绝布尔或带 when 的 switch、按引用遍历和直接遍历内联数组 |
-| FE-215、FE-511、FE-512、FE-513、FE-515 | `ReferenceConversions` 检查向上转型、跨层 `is` 类型测试和局部变量绑定、`as`、强制向下转型、空值和不兼容引用 trap。拒绝 `is null`、goto、throw 和 using 资源语句 |
+| FE-507、FE-508、FE-509、FE-510、FE-514 | `BranchesAndLoops` 验证循环、跳转、多标签、无匹配及空语句。`ViewsAndBounds` 验证只读视图遍历。接受布尔或带 `when` 的 `switch` 以及直接遍历内联数组，拒绝按引用遍历 |
+| FE-215、FE-511、FE-512、FE-513、FE-515 | `ReferenceConversions` 检查向上转型、跨层 `is` 类型测试和局部变量绑定、`as`、强制向下转型、空值和不兼容引用 trap。接受 `is null`，拒绝属性模式、含 decimal 的常量模式、goto、throw 和 using 资源语句 |
 | FE-601、FE-602、FE-603、FE-604、FE-605 | `ViewsAndBounds` 验证两种视图、长度、别名和动态边界。拒绝非法内联数组声明、含引用元素、只读写入、常量越界、视图构造、Slice、倒数索引和 stackalloc |
 | FE-606、FE-607 | 拒绝数组返回和集合表达式所在的脚本，以及缺少引用的 List 类型 |
 | FE-701、FE-702、FE-703 | `FloatingPointAndMath`、`IntegerResults` 检查 MathF、NaN 和整数极值。拒绝 Round 多参数重载、MathF.PI 及 Math.Abs |
@@ -71,10 +72,10 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Executi
 
 | 契约 | 用例及验证点 |
 |---|---|
-| FE-801、FE-802、FE-803 | `EntityLayoutAndLiveBytes` 核对实例布局和内嵌引用。`StaticBytesAndArrayStride` 核对宽度、对齐、空字段区与枚举底层类型。`RejectsSource` 检查值递归 |
+| FE-801、FE-802、FE-803 | `EntityLayoutAndLiveBytes` 核对实例布局和内嵌引用。`StaticBytesAndArrayStride` 核对宽度、对齐、空字段区与枚举底层类型。`ChecksSource` 检查值递归 |
 | FE-306、FE-804、FE-805 | `StaticBytesAndArrayStride` 逐字节核对跨文件静态区、负值、浮点、默认值、空根和补齐。`EntityLayoutAndLiveBytes` 检查空静态区。拒绝方法调用及 new S() 初值 |
-| FE-806、FE-807、FE-808 | `StaticBytesAndArrayStride` 检查长度 3、步长 8、总长 24。`LayoutAcceptsExactlySixteenMiB` 接受上限，`StorageLimits` 分别拒绝超限的数组、实例区、静态区和方法帧。`RejectsSource` 拒绝自定义打包 |
-| FE-901、FE-902、FE-903 | `RejectsSource` 把禁用操作嵌入枚举、默认参数、数组长度、字段、局部常量和 case 标签。最小有符号数与 −1 的除余在常量上下文被拒绝。`IntegerResults` 和 `Traps` 分别验证跳过与执行 |
+| FE-806、FE-807、FE-808 | `StaticBytesAndArrayStride` 检查长度 3、步长 8、总长 24。`LayoutAcceptsExactlySixteenMiB` 接受上限，`StorageLimits` 分别拒绝超限的数组、实例区、静态区和方法帧。`ChecksSource` 拒绝自定义打包 |
+| FE-901、FE-902、FE-903 | `ChecksSource` 把禁用操作嵌入枚举、默认参数、数组长度、字段、局部常量和 case 标签。最小有符号数与 −1 的除余在常量上下文被拒绝。`IntegerResults` 和 `Traps` 分别验证跳过与执行 |
 | FE-904、FE-905、FE-906 | `InvalidCompilerOptions`、`ReferencesRequireCompleteMatchingSet` 和 `InconsistentReference` 检查后缀、缺失清单、ABI、必需字段、程序集摘要、重名、自引用和传递依赖 |
 | FE-907、FE-908 | `LibraryAndDependencies` 检查嵌套类型元数据名、私有字段占用及根偏移、私有方法不可绑定。`InconsistentReference` 检查公开字段类型和静态字段名及虚方法签名不符。`SharedDependencyAndSeparateStatics` 通过真实引用程序集执行跨模块读写 |
 | FE-909 | `MismatchedInterfaceReference` 在引用程序集不变的条件下，分别验证清单中多余成员、槽号错误和缺失接口元数据 |
@@ -85,7 +86,18 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Executi
 
 模块实现见 [WasmModule.cs](../../backend/WasmModule.cs) 和 [Binaryen.cs](../../backend/Binaryen.cs)。帧、存储、调用和控制流分别见 [FunctionEmitter.cs](../../backend/FunctionEmitter.cs)、[Storage.cs](../../backend/Storage.cs)、[Calls.cs](../../backend/Calls.cs)、[Expressions.cs](../../backend/Expressions.cs) 和 [Statements.cs](../../backend/Statements.cs)。
 
-用例见 [ModuleTests.cs](../../tests/ModuleTests.cs)、[ExecutionTests.cs](../../tests/ExecutionTests.cs) 和 [GcTests.cs](../../tests/GcTests.cs)。
+用例见 [ModuleTests.cs](../../tests/ModuleTests.cs)、[ExecutionTests.cs](../../tests/ExecutionTests.cs)、[LanguageTests.cs](../../tests/LanguageTests.cs) 和 [GcTests.cs](../../tests/GcTests.cs)。
+
+`LanguageTests` 为同一份脚本生成默认优化和 `--no-opt` 两个模块。每个输入分别用独立运行时验证两份结果。下表中的入口名对应 `ResultsWithAndWithoutOptimization` 的第一个参数。使用 `Mark` 的入口将求值顺序记录在返回值的高位。
+
+| 契约 | 脚本入口及验证点 |
+|---|---|
+| FE-212、FE-305、FE-311 至 FE-315 | `Widths` 检查基础类型大小。`Construction`、`Defaults`、`Implicit` 区分字段初值、构造器链、显式和隐式无参构造、泛型 `new()`、`default` 与 `init` 的执行顺序 |
+| FE-314、FE-406、FE-510 | `Copy` 检查 `with` 对值字段和引用字段的浅复制。`Borrow` 验证只读参数调用可变方法时复制，且仍能观察同址写入。`Iterate` 验证直接遍历内联数组时复制当前元素并读到后续元素的修改 |
+| FE-209、FE-316、BE-305、BE-310 | `NullTests`、`Fallback`、`Field`、`NullWrite`、`Index` 验证判空、短路、写回次数和赋值结果。`Named`、`Postfix` 检查命名下标的求值顺序和两个访问器各自的结构体实参副本 |
+| FE-509、FE-511、BE-313 | `Bool`、`Labels`、`Guard` 验证布尔分支、守卫顺序和模式绑定。`Range`、`Unsigned`、`Floating`、`State`、`Generic` 验证组合模式、无符号边界、NaN、枚举及泛型常量匹配。`Nested` 检查未选分支跳过除零。`Partial` 的命中与未命中分别返回指定值和触发 `UnmatchedSwitchExpressionTraps` 所检查的 trap |
+
+以下用例覆盖模块生成、存储、调用和控制流。
 
 | 契约 | 用例及验证点 |
 |---|---|
@@ -98,11 +110,11 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Executi
 | BE-208、BE-209、BE-210 | `InvalidObjectsTrap` 验证空引用解引用。`ViewFrameTracksOnlyOwner` 核对视图副本 12 字节、长度偏移 4、唯一根偏移 8。`ViewsAndBounds` 检查下标只求值一次、首尾、−1 和等于长度两种越界 |
 | BE-301、BE-302、BE-303 | `CallsAndCopies` 的 Shallow、Named、Borrow 验证接收者和隐藏结果地址顺序、命名实参按源码求值、默认值及 ref/in/out 的别名行为 |
 | BE-304、BE-305、BE-306 | `CallsAndCopies` 的 Init、Property、Setter 记录构造实参、字段初值、构造器、初始化器和访问器的执行顺序。检查属性后缀递增只捕获一次接收者和 setter 修改副本后赋值结果仍独立 |
-| BE-307、BE-308 | `CallsAndCopies` 的 Shallow 和 Borrow 验证引用身份与 in 防御性复制。`RejectsSource` 检查装箱比较 |
+| BE-307、BE-308 | `CallsAndCopies` 的 Shallow 和 Borrow 验证引用身份与 in 防御性复制。`ChecksSource` 检查装箱比较 |
 | BE-309 | `ConstructorCopiesOtherReadonlyFields` 为已知缺陷，标记为跳过。两个字段从零开始，将实例字段计数乘 10 再加静态字段计数。正确结果为 0，当前实现为 11。修复后去掉该方法的 `Skip` 并运行原断言 |
 | BE-310、BE-311、BE-312、BE-313 | `BranchesAndLoops` 验证短路与按位布尔运算的不同副作用、未选分支除零、for 迭代部分、后测循环和只求值一次的 switch。`ContinueClearsBranchAndConditionRoots` 验证跨层 continue |
 | BE-314 | `ViewsAndBounds` 和 `ViewAndIterationKeepOwner` 检查空视图、集合快照、循环中改写原视图及回收期间所有者存活 |
-| BE-211、BE-315、BE-412 | 通过 `RejectsSource` 验证数组、字符串、Lambda、async、throw、decimal 和自定义运算符等源码在编译期被拒绝 |
+| BE-211、BE-315、BE-412 | 通过 `ChecksSource` 验证数组、字符串、Lambda、async、throw、decimal 和自定义运算符等源码在编译期被拒绝 |
 | BE-106、BE-109、BE-201、BE-305、BE-315 | `MultipleInterfacesAndExplicitMembers` 在两种优化设置下检查 ABI 3、共享父接口去重、实现类大小、`ss_interface` 和 `call_indirect`，并执行多接口属性读写 |
 | BE-206、BE-301、BE-302、BE-303、BE-315 | `TypedCallKeepsReceiverAlive` 在两页内存中用后续实参清空原引用并触发回收，验证接收者只求值一次、可选参数、`ref` 写回及结构体结果 |
 
@@ -115,8 +127,8 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Executi
 | BE-401、BE-402 | `IntegerResults` 和 `Traps` 比较回绕、窄化、byte 自增与移位写回、枚举自增和有符号乘法的边界 |
 | BE-403、BE-404 | `IntegerResults`、`Traps` 覆盖 long 加减和取负、ulong 进借位、零乘数、正常乘积、溢出与除回时的特殊值 |
 | BE-405、BE-406、BE-407 | `IntegerResults`、`Traps` 检查整数商和余数、除零、两种位宽的极小值与 −1、移位计数 65、符号扩展及同宽有无符号转换 |
-| BE-408、BE-409 | `FloatingPointAndMath` 和 `Traps` 检查浮点升降精度、负零、无穷大、NaN、向零截断和窄目标范围。`RejectsSource` 拒绝动态非受检转换 |
-| BE-410、BE-411 | `FloatingPointAndMath` 检查六条 f32 指令、中点取偶及 Sin、Cos 的导入和执行。`RejectsSource` 拒绝额外重载 |
+| BE-408、BE-409 | `FloatingPointAndMath` 和 `Traps` 检查浮点升降精度、负零、无穷大、NaN、向零截断和窄目标范围。`ChecksSource` 拒绝动态非受检转换 |
+| BE-410、BE-411 | `FloatingPointAndMath` 检查六条 f32 指令、中点取偶及 Sin、Cos 的导入和执行。`ChecksSource` 拒绝额外重载 |
 | BE-501、BE-502、BE-503 | `LibraryAndDependencies` 检查构造器、访问器和重载的成员 ID。`SharedDependencyAndSeparateStatics` 检查各来源的全局量导入次数和读写结果。`InconsistentReference` 检查缺失链接 |
 | BE-504、BE-509、BE-510 | `InvalidExports` 拒绝歧义、不可见方法、非法别名、字段、访问器、结构体实例与构造器、聚合结果、视图和 ref 参数 |
 | BE-505、BE-506 | `EntryMetadataAndRootResults` 检查构造器和实例方法的元数据与句柄顺序。`IntegerResults`、`Traps` 区分布尔、窄整数和枚举的合法范围，允许未命名枚举值 |
@@ -171,6 +183,8 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Executi
 | Entity 映射 | `EntityLayoutAndLiveBytes` 用独立的期望偏移读出 28 字节，检查 Position 从 4 开始、引用在 20 和 24、堆块为 40 字节 |
 | 栈上 Link.Target | `StackLinkAcrossModules` 清空宿主根与静态根后跨模块分配，返回原偏移且字段仍为 42 |
 | 后续实参触发回收 | `EarlierOperandSurvivesAllocationAndConstructor` 先占用两个块，首个实参或接收者占第三块。第二个实参的分配和构造器内连续分配均触发回收，两个值仍为 11 和 22 |
+| 内联数组的临时所有者 | `InlineIterationKeepsTemporaryOwner` 在读取前两个元素之间触发回收，仍能从临时对象的字段读出 31 和 32 |
+| 模式匹配的根生命周期 | `SwitchKeySurvivesGuardAndIsReleasedOnContinue` 在失败的守卫中触发回收，下一分支仍能读到原对象。执行 `continue` 后，后续调用可使用全部三个堆块 |
 | 模块间引用环 | `StaticRootOwnsCrossModuleCycle` 由主模块与库各分配一个同类型节点，静态根存在时跳过两个活块，清空后下一次分配复用首地址 |
 | 整数与旧句柄 | `OnlyRootsKeepCyclesAlive` 检查静态整数保留旧偏移时对象仍可回收。`RootLifetime` 的 stale 行检查同一槽复用后旧句柄失效 |
 | 内存增长 | `ReadAgainAfterGrowth` 检查第三页从不可读变为可读，重新取得的对象偏移和字节内容保持一致 |

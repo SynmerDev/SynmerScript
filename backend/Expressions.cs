@@ -22,22 +22,27 @@ partial class FunctionEmitter
             IInstanceReferenceOperation instance when type.IsReferenceType => Receiver(instance),
             IPropertyReferenceOperation { Property.Name: "Length" } p when compiler.IsView(p.Instance?.Type) =>
                 $"(i32.load offset=4 {Value(p.Instance!)})",
-            IPropertyReferenceOperation { Property.IsIndexer: false } p => PropertyGet(p),
             _ when IsLocation(op) => Read(Location(op)),
+            IPropertyReferenceOperation p => PropertyGet(p),
             IDefaultValueOperation => Default(type),
             ITypeParameterObjectCreationOperation parameter => Create(parameter, parameter.Initializer),
             IObjectCreationOperation creation => Create(creation, creation.Initializer),
+            IWithOperation copy => With(copy),
             IInvocationOperation call => Invoke(call),
             IConversionOperation conversion => Convert(conversion),
-            IIsTypeOperation test => IsInstance(test.ValueOperand, test.TypeOperand),
-            IIsPatternOperation { Pattern: IDeclarationPatternOperation
-                { MatchedType: { } match, DeclaredSymbol: ILocalSymbol local } } test =>
-                IsInstance(test.Value, match, local),
+            IIsTypeOperation test => IsPattern(test.ValueOperand, test),
+            IIsPatternOperation test => IsPattern(test.Value, test.Pattern),
+            ISwitchExpressionOperation selection => SwitchExpression(selection),
+            ICoalesceOperation { Value.Type: ITypeParameterSymbol } coalesce when type.IsValueType => Value(coalesce.Value),
+            ICoalesceOperation coalesce when type.IsReferenceType =>
+                Coalesce(Value(coalesce.Value), Value(coalesce.WhenNull)),
             IUnaryOperation unary => Unary(unary, Value(unary.Operand)),
             IBinaryOperation binary => EvaluateBinary(binary),
             IConditionalOperation { IsRef: false } cond =>
                 $"(if (result {Representation(type)}) {Value(cond.Condition)} (then {Value(cond.WhenTrue)}) (else {Value(cond.WhenFalse!)}))",
             ISimpleAssignmentOperation { IsRef: false } assign => Assign(op, assign.Target, assign.Value),
+            ICoalesceAssignmentOperation { Target.Type: ITypeParameterSymbol } assign when type.IsValueType => Value(assign.Target),
+            ICoalesceAssignmentOperation assign when type.IsReferenceType => Assign(op, assign.Target, assign.Value),
             ICompoundAssignmentOperation compound => Assign(op, compound.Target, compound.Value),
             IIncrementOrDecrementOperation inc => Assign(op, inc.Target, null),
             _ => throw Error(op.Syntax, $"Unsupported expression '{op.Kind}'.")
@@ -56,9 +61,9 @@ partial class FunctionEmitter
 
     string Convert(IConversionOperation op)
     {
-        if (op.Conversion.IsIdentity) return Value(op.Operand);
-        if (op.Operand is IDefaultValueOperation && (op.Operand.Type == null ||
-            SymbolEqualityComparer.Default.Equals(op.Type, op.Operand.Type))) return Default(Closed(op.Type!));
+        // Target-typed expressions are already bound with their concrete result type.
+        if (SymbolEqualityComparer.Default.Equals(op.Type, op.Operand.Type)) return Value(op.Operand);
+        if (op.Operand is IDefaultValueOperation { Type: null }) return Default(Closed(op.Type!));
         if (compiler.IsView(op.Type)) return View(op);
         if (op.OperatorMethod != null || op.Operand.Type == null)
             throw Error(op.Syntax, $"Unsupported conversion to '{op.Type}'.");
@@ -78,17 +83,10 @@ partial class FunctionEmitter
         return ConvertValue(Scalar(Closed(op.Operand.Type)), Scalar(Closed(op.Type!)), Value(op.Operand), op.IsChecked, op.Syntax);
     }
 
-    string IsInstance(IOperation operand, ITypeSymbol target, ILocalSymbol? local = null)
+    string Coalesce(string left, string right)
     {
-        if (Closed(target) is not INamedTypeSymbol { IsReferenceType: true } type ||
-            !compiler.Layouts.Types.ContainsKey(type) || operand.Type != null && Closed(operand.Type).IsValueType)
-            throw Error(operand.Syntax, "Type tests require script classes or interfaces.");
-        var value = Value(operand);
-        if (local == null) return $"(call {module.Runtime("ss_is")} {value} {module.TypeId(type)})";
         var temp = Temp("i32");
-        var match = $"(call {module.Runtime("ss_is")} {Get(temp)} {module.TypeId(type)})";
-        var bind = Declare(local, operand.Syntax, Get(temp));
-        return Block("i32", $"(local.set {temp} {value}) (if (result i32) {match} (then {bind} {I32(1)}) (else {I32(0)}))");
+        return $"(if (result i32) (local.tee {temp} {left}) (then {Get(temp)}) (else {right}))";
     }
 
     string EvaluateBinary(IBinaryOperation op)

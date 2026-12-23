@@ -244,6 +244,55 @@ public class GenericTests : Scripts
         Assert.Equal(11, vm.CallModule("Core", "count"));
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void ExtensionsAndIndexersAcrossModules(bool publishSource, bool optimize)
+    {
+        string[] options = optimize ? [] : ["--no-opt"];
+        string[] specialization = publishSource ? ["--publish-source"] : ["--instantiate", "Ops.Identity<Counter>"];
+        var lib = Build("Api", """
+            public struct Counter {
+                public int N = 5;
+                public Counter() { N++; }
+            }
+            public static class Ops {
+                public static T Identity<T>(this T value) => value;
+                public static void Add(this ref Counter c, int n = 3) => c.N += n;
+                public static int Read(this ref readonly Counter c) => c.N;
+            }
+            public interface ICells { int this[int i] { get; set; } }
+            public class Cells : ICells {
+                int n;
+                public int Initial { init => n = value; }
+                public virtual int this[int i] { get => n + i; set => n = value - i; }
+                public static int Update(ICells cells) => cells[2] += 3;
+            }
+            """, [], ["--library", .. specialization, .. options]);
+        var app = Build("App", """
+            public class Derived : Cells {
+                public override int this[int i] { get => base[i] + 1; set => base[i] = value * 2; }
+                public static int Extensions() {
+                    Counter original = new();
+                    var copy = original.Identity();
+                    copy.Add();
+                    return original.Read() * 10 + copy.Read();
+                }
+                public static int Dispatch() {
+                    Derived cells = new() { Initial = 4 };
+                    int result = Update(cells);
+                    return result * 100 + cells[0];
+                }
+            }
+            """, ["Derived.Extensions=extensions", "Derived.Dispatch=dispatch"],
+            ["--reference", FilePath("Api.ref.dll"), .. options]);
+        using var vm = new Runtime(app, [lib]);
+        Assert.Equal(6_9, vm.Call("extensions"));
+        Assert.Equal(10_19, vm.Call("dispatch"));
+    }
+
     [Fact]
     public void OverrideThroughNonGenericLibraryBase()
     {

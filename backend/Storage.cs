@@ -81,9 +81,9 @@ partial class FunctionEmitter
         return Block("i32", $"(if (i32.eqz (local.tee {temp} {value})) (then unreachable)) {Get(temp)}");
     }
 
-    static bool IsLocation(IOperation op) => op is ILocalReferenceOperation or IParameterReferenceOperation
-        or IInstanceReferenceOperation or IFieldReferenceOperation or IInlineArrayAccessOperation
-        or IPropertyReferenceOperation { Property.IsIndexer: true };
+    bool IsLocation(IOperation op) => op is ILocalReferenceOperation or IParameterReferenceOperation
+        or IInstanceReferenceOperation or IFieldReferenceOperation or IInlineArrayAccessOperation ||
+        op is IPropertyReferenceOperation { Property.IsIndexer: true } p && compiler.IsView(p.Instance?.Type);
 
     Slot Location(IOperation op, string? owner = null)
     {
@@ -109,8 +109,7 @@ partial class FunctionEmitter
             case IInlineArrayAccessOperation inline:
                 var layout = compiler.Layouts.Types[(INamedTypeSymbol)Closed(inline.Instance.Type!)];
                 return Element(op, StorageAddress(inline.Instance, owner), I32(layout.Length), inline.Argument);
-            case IPropertyReferenceOperation { Property.IsIndexer: true } index
-                when compiler.IsView(index.Instance?.Type):
+            case IPropertyReferenceOperation { Property.IsIndexer: true } index:
                 var view = Temp("i32");
                 var capture = $"(local.set {view} {Value(index.Instance!)})";
                 if (owner != null) capture += $" (local.set {owner} (i32.load offset=8 {Get(view)}))";
@@ -164,12 +163,12 @@ partial class FunctionEmitter
     string Assign(IOperation op, IOperation target, IOperation? rhs)
     {
         if (target is IDiscardOperation) return Value(rhs!);
-        if (target is IPropertyReferenceOperation { Property.IsIndexer: false } property)
+        if (target is IPropertyReferenceOperation property && !IsLocation(property))
             return PropertySet(property, op, rhs);
         return Update(Location(target), op, rhs);
     }
 
-    string Update(Slot slot, IOperation op, IOperation? rhs)
+    string Update(Slot slot, IOperation op, IOperation? rhs, string setter = "")
     {
         var wasm = Representation(slot.Type);
         var setup = "";
@@ -193,6 +192,9 @@ partial class FunctionEmitter
         else
             write = Value(rhs!);
         if (!postfix) write = $"(local.tee {result} {write})";
-        return Block(wasm, $"{setup} {Store(slot, write)} {Get(result)}");
+        var assign = $"{Store(slot, write)} {setter} {Get(result)}";
+        if (op is ICoalesceAssignmentOperation)
+            assign = Coalesce(Read(slot), Block(wasm, assign));
+        return Block(wasm, $"{setup} {assign}");
     }
 }

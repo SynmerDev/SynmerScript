@@ -83,6 +83,7 @@ internal sealed partial class FunctionEmitter
         for (var scope = branch.Parent; scope != target; scope = scope!.Parent)
         {
             if (scope is IBlockOperation block) code.Append(ClearLocals(block.Locals));
+            if (scope is ISwitchCaseOperation section) code.Append(ClearLocals(section.Locals));
             if (scope is ISwitchOperation selection) code.Append(ClearLocals(selection.Locals));
         }
         return code.Append($" (br {label})").ToString();
@@ -116,18 +117,38 @@ internal sealed partial class FunctionEmitter
 
     string ForEach(IForEachLoopOperation loop)
     {
-        if (!compiler.IsView(loop.Collection.Type) || loop.LoopControlVariable is not IVariableDeclaratorOperation variable)
-            throw Error(loop.Syntax, "Foreach requires a by-value iteration variable and a Span or ReadOnlySpan.");
+        if (loop.LoopControlVariable is not IVariableDeclaratorOperation variable)
+            throw Error(loop.Syntax, "Foreach requires a by-value iteration variable.");
 
-        var element = ((INamedTypeSymbol)Closed(loop.Collection.Type!)).TypeArguments[0];
-        var view = Temp("i32");
+        var collection = Closed(loop.Collection.Type!);
+        var source = Temp("i32");
+        ITypeSymbol element;
+        string capture, data, length;
+        if (compiler.IsView(collection))
+        {
+            element = ((INamedTypeSymbol)collection).TypeArguments[0];
+            capture = Value(loop.Collection);
+            data = $"(i32.load {Get(source)})";
+            length = $"(i32.load offset=4 {Get(source)})";
+        }
+        else if (collection is INamedTypeSymbol array && compiler.Layouts.Types.TryGetValue(array, out var layout)
+            && layout.Length > 0)
+        {
+            var info = compiler.Model(loop.Syntax).GetForEachStatementInfo((ForEachStatementSyntax)loop.Syntax);
+            element = Closed(info.ElementType!);
+            capture = StorageAddress(loop.Collection);
+            data = Get(source);
+            length = I32(layout.Length);
+        }
+        else throw Error(loop.Syntax, "Foreach requires an inline array, Span or ReadOnlySpan.");
+
         var index = Temp("i32");
-        string snapshot = $"(local.set {view} {Value(loop.Collection)}) (local.set {index} (i32.const 0))";
-        // Keep the owner of a view into a heap object rooted until the loop exits.
+        string snapshot = $"(local.set {source} {capture}) (local.set {index} (i32.const 0))";
+        // Keep the owner of an interior address rooted until the loop exits.
         string release = DetachCleanup();
-        string test = $"(i32.lt_u {Get(index)} (i32.load offset=4 {Get(view)}))";
+        string test = $"(i32.lt_u {Get(index)} {length})";
         string offset = $"(i32.mul {Get(index)} {I32(compiler.Layouts.SizeOf(element))})";
-        string address = $"(i32.add (i32.load {Get(view)}) {offset})";
+        string address = $"(i32.add {data} {offset})";
         // Declare copies a struct directly from the source element into its iteration slot.
         string value = Aggregate(element) ? address : ReadAddress(element, address);
         if (!SymbolEqualityComparer.Default.Equals(Closed(variable.Symbol.Type), element))
@@ -143,16 +164,15 @@ internal sealed partial class FunctionEmitter
 
     string Switch(ISwitchOperation selection)
     {
-        var type = Scalar(Closed(selection.Value.Type!));
-        if (type is SpecialType.None or SpecialType.System_Boolean or SpecialType.System_Single or SpecialType.System_Double)
-            throw Error(selection.Value.Syntax, "Switch requires an integer or enum value.");
-        string wasm = Wasm(type);
-        string key = Temp(wasm);
+        var input = Closed(selection.Value.Type!);
+        string key = Temp(Representation(input));
         string label = "$case" + targets.Count + "_";
         string exit = label + "end", fallback = exit;
         targets.Add(selection.ExitLabel, (selection, exit));
         var code = new StringBuilder($"(block {exit}\n");
-        code.AppendLine(Finish($"(local.set {key} {Value(selection.Value)})"));
+        code.AppendLine($"(local.set {key} {Value(selection.Value)})");
+        // A guard may allocate or replace the original reference before another case tests it.
+        string release = DetachCleanup();
 
         // Each branch exits a block directly before the selected section's body.
         for (int i = selection.Cases.Length - 1; i >= 0; --i)
@@ -162,20 +182,26 @@ internal sealed partial class FunctionEmitter
             foreach (var clause in selection.Cases[i].Clauses)
             {
                 if (clause is IDefaultCaseClauseOperation)
-                    fallback = label + i;
-                else if (clause is ISingleValueCaseClauseOperation single)
                 {
-                    Constants.Check(compiler, single.Value, binding);
-                    string literal = Constant(type, single.Value.ConstantValue.Value);
-                    code.AppendLine($"(br_if {label}{i} ({wasm}.eq {Get(key)} {literal}))");
+                    fallback = label + i;
+                    continue;
                 }
-                else throw Error(clause.Syntax, "Switch labels must be constants or default.");
+                var test = clause switch
+                {
+                    ISingleValueCaseClauseOperation single => MatchConstant(input, Get(key), single.Value),
+                    IPatternCaseClauseOperation pattern => Match(input, Get(key), pattern.Pattern, pattern.Guard),
+                    _ => throw Error(clause.Syntax, "Unsupported switch label.")
+                };
+                code.AppendLine($"(br_if {label}{i} {Condition(test)})");
+                code.Append(ClearLocals(selection.Cases[i].Locals));
             }
         }
+        if (fallback == exit) code.Append(release);
         code.AppendLine($"(br {fallback})");
         foreach (var section in selection.Cases)
         {
             code.AppendLine(")");
+            code.Append(release);
             code.AppendLine(Statements(section.Body));
         }
         return code.Append(')').Append(ClearLocals(selection.Locals)).ToString();

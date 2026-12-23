@@ -128,15 +128,14 @@ internal sealed partial class Compiler
                         when field.Modifiers.Any(SyntaxKind.StaticKeyword) || field.Modifiers.Any(SyntaxKind.ConstKeyword):
                         constants.Add(((IFieldInitializerOperation)model.GetOperation(value)!).Value);
                         break;
-                    case PropertyDeclarationSyntax property:
-                        if (property.Initializer != null || property.AccessorList?.Accessors.Any(a =>
-                            a.IsKind(SyntaxKind.InitAccessorDeclaration) || a.Body == null && a.ExpressionBody == null &&
-                            property.Parent is not InterfaceDeclarationSyntax && !property.Modifiers.Any(SyntaxKind.AbstractKeyword)) == true)
-                            throw Error(property, "Properties require explicit get or set bodies.");
+                    case BasePropertyDeclarationSyntax property when property is PropertyDeclarationSyntax or IndexerDeclarationSyntax:
+                        if (property is PropertyDeclarationSyntax { Initializer: not null } ||
+                            property.Parent is not InterfaceDeclarationSyntax && !property.Modifiers.Any(SyntaxKind.AbstractKeyword) &&
+                            property.AccessorList?.Accessors.Any(a => a.Body == null && a.ExpressionBody == null) == true)
+                            throw Error(property, "Properties require explicit get or set bodies, including init accessors.");
                         break;
                     case MemberDeclarationSyntax member when member is not (BaseNamespaceDeclarationSyntax or
                         FieldDeclarationSyntax or EnumMemberDeclarationSyntax or MethodDeclarationSyntax or ConstructorDeclarationSyntax):
-                    case ConstructorInitializerSyntax { Parent.Parent: StructDeclarationSyntax }:
                     case LocalFunctionStatementSyntax or AnonymousFunctionExpressionSyntax:
                         throw Error(node, $"Unsupported declaration or expression '{node.Kind()}'.");
                     case PostfixUnaryExpressionSyntax post when post.IsKind(SyntaxKind.SuppressNullableWarningExpression):
@@ -170,9 +169,8 @@ internal sealed partial class Compiler
             foreach (var p in method.Parameters)
             {
                 RequireType(p.Type, Site(p), allowView: p.RefKind == RefKind.None);
-                if (p.IsParams || p.RefKind == RefKind.RefReadOnlyParameter ||
-                    (p.RefKind != RefKind.None && !p.Type.IsValueType))
-                    throw Error(Site(p), "Only synchronous ref/in/out value parameters are supported.");
+                if (p.IsParams || (p.RefKind != RefKind.None && !p.Type.IsValueType))
+                    throw Error(Site(p), "Only synchronous ref/in/out/ref readonly value parameters are supported.");
             }
         }
     }
@@ -183,9 +181,8 @@ internal sealed partial class Compiler
             MethodKind.Constructor or MethodKind.PropertyGet or MethodKind.PropertySet) ||
             method.IsAsync || method.IsExtern ||
             method.IsOverride && method.OverriddenMethod?.ContainingType.SpecialType != SpecialType.None ||
-            method.IsVararg || method.IsExtensionMethod || method.RefKind != RefKind.None ||
-            method.IsPartialDefinition || method.PartialDefinitionPart != null ||
-            method.MethodKind == MethodKind.Constructor && method.ContainingType.IsValueType && method.Parameters.IsEmpty)
+            method.IsVararg || method.RefKind != RefKind.None ||
+            method.IsPartialDefinition || method.PartialDefinitionPart != null)
             throw Error(Site(method), $"Unsupported method declaration '{method}'.");
     }
 

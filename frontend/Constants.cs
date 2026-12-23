@@ -45,6 +45,8 @@ internal static class Constants
 
             switch (op)
             {
+                case ISizeOfOperation size when Compiler.Scalar(size.TypeOperand) != SpecialType.None:
+                    break;
                 case IFieldReferenceOperation field:
                     CheckType(field.Field.ContainingType, op.Syntax, field.Field);
                     break;

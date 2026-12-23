@@ -84,8 +84,6 @@ internal sealed class Layouts
                 foreach (var variable in member.Declaration.Variables)
                 {
                     var field = binding.Member((IFieldSymbol)model.GetDeclaredSymbol(variable)!);
-                    if (type.IsValueType && !field.IsStatic && variable.Initializer != null)
-                        throw Error(variable.Initializer, "Struct instance fields cannot have initializers.");
                     (field.IsStatic ? shared : fields).Add(field);
                 }
             }

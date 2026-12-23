@@ -56,7 +56,8 @@ partial class FunctionEmitter
         var getter = Accessor(op.Property, setter: false);
         var setup = new StringBuilder();
         var receiver = CaptureReceiver(getter, op.Instance, setup);
-        return Call(getter, op.Syntax, receiver, setup, [], op.Instance?.Syntax is not BaseExpressionSyntax);
+        var args = Arguments(op.Arguments, setup);
+        return Call(getter, op.Syntax, receiver, setup, args, op.Instance?.Syntax is not BaseExpressionSyntax);
     }
 
     string PropertySet(IPropertyReferenceOperation property, IOperation op, IOperation? rhs)
@@ -65,26 +66,33 @@ partial class FunctionEmitter
         bool dispatch = property.Instance?.Syntax is not BaseExpressionSyntax;
         var setup = new StringBuilder();
         var receiver = CaptureReceiver(setter, property.Instance, setup);
+        var args = Arguments(property.Arguments, setup);
         var type = Closed(property.Property.Type);
         var value = Temp(Representation(type));
         var slot = new Slot(type, value, Local: true);
         if (op is not ISimpleAssignmentOperation)
         {
             var getter = Accessor(property.Property, setter: false);
-            var read = Call(getter, property.Syntax, receiver, new(), [], dispatch);
+            // The getter can modify its by-value index parameters. Preserve the originals for the setter.
+            var inputs = args;
+            foreach (var p in getter.Parameters)
+            {
+                if (p.RefKind != RefKind.None || !Aggregate(p.Type)) continue;
+                if (inputs == args) inputs = (string[])args.Clone();
+                inputs[p.Ordinal] = ReadAddress(p.Type, args[p.Ordinal]);
+            }
+            var read = Call(getter, property.Syntax, receiver, new(), inputs, dispatch);
             setup.AppendLine(Store(slot, read));
         }
-        var result = Temp(Representation(type));
-        setup.AppendLine($"(local.set {result} {Update(slot, op, rhs)})");
         // A setter can mutate its by-value parameter. Keep the assignment result separate.
         var argument = Aggregate(type) ? ReadAddress(type, Get(value)) : Get(value);
-        setup.AppendLine(module.Call(setter, property.Syntax, $"{receiver} {argument}", dispatch ? receiver : null));
-        return Block(Representation(type), $"{setup} {Get(result)}");
+        var write = module.Call(setter, property.Syntax, $"{receiver} {string.Join(' ', args)} {argument}", dispatch ? receiver : null);
+        return Block(Representation(type), $"{setup} {Update(slot, op, rhs, write)}");
     }
 
     bool ReadonlyLocation(IOperation op) => op switch
     {
-        IParameterReferenceOperation p => p.Parameter.RefKind == RefKind.In,
+        IParameterReferenceOperation p => p.Parameter.RefKind is RefKind.In or RefKind.RefReadOnlyParameter,
         IInstanceReferenceOperation => method.IsReadOnly,
         IFieldReferenceOperation f => (f.Field.IsReadOnly && method.MethodKind != MethodKind.Constructor) ||
             f.Instance is { } receiver && Closed(receiver.Type!).IsValueType && ReadonlyLocation(receiver),
@@ -163,27 +171,41 @@ partial class FunctionEmitter
             ? Protect(type, $"(call {module.Runtime("ss_alloc")} {module.TypeId(type)})")
             : Default(type);
         setup.AppendLine($"(local.set {temp} {storage})");
-        if (type.IsReferenceType || args.Length != 0)
+        // new T() acquires a concrete constructor only after substitution.
+        var target = creation == null ? type.InstanceConstructors.Single(c => c.Parameters.Length == 0)
+            : binding.Method(creation.Constructor!);
+        if (type.IsReferenceType || !target.IsImplicitlyDeclared)
         {
-            // new T() acquires a concrete constructor only after substitution.
-            var target = creation == null ? type.InstanceConstructors.Single(c => c.Parameters.Length == 0)
-                : binding.Method(creation.Constructor!);
             var constructor = module.MethodName(target, op.Syntax);
             setup.AppendLine($"(call {constructor} {receiver} {string.Join(' ', args)})");
         }
 
-        if (initializer != null)
-        {
-            var outer = initializerReceiver;
-            initializerReceiver = receiver;
-            foreach (var assignment in initializer.Initializers)
-            {
-                if (assignment is not ISimpleAssignmentOperation init)
-                    throw Error(assignment.Syntax, "Expected a field or property assignment in object initializer.");
-                setup.AppendLine($"(drop {Assign(init, init.Target, init.Value)})");
-            }
-            initializerReceiver = outer;
-        }
+        if (initializer != null) Initialize(setup, receiver, initializer);
         return Block("i32", $"{setup} {receiver}");
+    }
+
+    string With(IWithOperation op)
+    {
+        var type = Closed(op.Type!);
+        if (!Aggregate(type) || compiler.IsView(type))
+            throw Error(op.Syntax, "With expressions require a script struct.");
+        // Value produces an independent struct copy before any initializer is evaluated.
+        var temp = Temp("i32");
+        var setup = new StringBuilder($"(local.set {temp} {Value(op.Operand)})");
+        Initialize(setup, Get(temp), op.Initializer);
+        return Block("i32", $"{setup} {Get(temp)}");
+    }
+
+    void Initialize(StringBuilder setup, string receiver, IObjectOrCollectionInitializerOperation initializer)
+    {
+        var outer = initializerReceiver;
+        initializerReceiver = receiver;
+        foreach (var assignment in initializer.Initializers)
+        {
+            if (assignment is not ISimpleAssignmentOperation init)
+                throw Error(assignment.Syntax, "Expected a field or property assignment in object initializer.");
+            setup.AppendLine($"(drop {Assign(init, init.Target, init.Value)})");
+        }
+        initializerReceiver = outer;
     }
 }

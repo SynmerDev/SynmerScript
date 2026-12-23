@@ -270,6 +270,7 @@ partial class Compiler
                     case IMemberReferenceOperation member: Use(binding.Type(member.Member.ContainingType)); break;
                     case IVariableDeclaratorOperation variable: Use(binding.Type(variable.Symbol.Type)); break;
                     case IIsTypeOperation test: Use(binding.Type(test.TypeOperand)); break;
+                    case ITypePatternOperation pattern: Use(binding.Type(pattern.MatchedType)); break;
                     case IDeclarationPatternOperation { MatchedType: { } match }: Use(binding.Type(match)); break;
                 }
             }

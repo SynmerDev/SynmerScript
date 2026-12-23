@@ -138,8 +138,9 @@ internal sealed partial class FunctionEmitter
     void EmitConstructor(StringBuilder code, IInvocationOperation? initializer)
     {
         var type = method.ContainingType;
+        // A call to the implicit struct constructor only zeroes storage, already done by Create.
+        if (type.IsValueType && initializer?.TargetMethod.IsImplicitlyDeclared == true) initializer = null;
         var target = initializer == null ? null : binding.Method(initializer.TargetMethod);
-        // Only the constructor that eventually calls base runs this class's field initializers.
         if (!SymbolEqualityComparer.Default.Equals(target?.ContainingType, type))
             EmitInitializers(code);
         if (initializer != null)
@@ -157,7 +158,7 @@ internal sealed partial class FunctionEmitter
             var args = target.Parameters.Select(p =>
             {
                 var value = p.ExplicitDefaultValue == null ? Default(p.Type) : Constant(Scalar(p.Type), p.ExplicitDefaultValue);
-                return p.RefKind == RefKind.In ? TemporaryAddress(p.Type, value) : value;
+                return p.RefKind is RefKind.In or RefKind.RefReadOnlyParameter ? TemporaryAddress(p.Type, value) : value;
             });
             code.AppendLine(Finish(module.Call(target, Compiler.Site(type), $"{Get("$this")} {string.Join(' ', args)}")));
         }

@@ -72,6 +72,27 @@ public class HeapModules : Scripts
                     }
                     return sum;
                 }
+                public static int Inline() {
+                    int sum = 0, count = 0;
+                    foreach (int n in Big.Make(31).Data) {
+                        sum += n;
+                        if (++count == 2) break;
+                        Big.Churn();
+                    }
+                    return sum;
+                }
+                static bool Reject() { Big.Churn(); return false; }
+                public static int Guard() {
+                    for (int i = 0; i < 1; ++i) {
+                        switch (Big.Make(37)) {
+                            case not null when Reject(): return -1;
+                            case Big item when item.Value == 37: continue;
+                            default: return -2;
+                        }
+                    }
+                    // All three blocks are needed here. The key and item must both be out of scope.
+                    return Pair(Big.Make(11), new Big(22, true));
+                }
                 public static int ExitScope() {
                     for (int i = 0; i < 1; ++i) {
                         switch (i) {
@@ -96,6 +117,7 @@ public class HeapModules : Scripts
                 public static Ring Fresh() => Ring.Make(7);
             }
             """, ["Graph.Seed=seed", "Graph.StackOnly=stack", "Graph.Args=args", "Graph.View=view",
+                "Graph.Inline=inline", "Graph.Guard=guard",
                 "Graph.ExitScope=exit", "Graph.Cycle=cycle", "Graph.Head=head", "Graph.Clear=clear", "Graph.Fresh=fresh"],
             "--reference", FilePath("Pool.ref.dll"));
     }
@@ -152,6 +174,20 @@ public class GcTests(HeapModules scripts) : IClassFixture<HeapModules>
     {
         using var vm = scripts.Open();
         Assert.Equal(63, vm.Call("view"));
+    }
+
+    [Fact]
+    public void InlineIterationKeepsTemporaryOwner()
+    {
+        using var vm = scripts.Open();
+        Assert.Equal(63, vm.Call("inline"));
+    }
+
+    [Fact]
+    public void SwitchKeySurvivesGuardAndIsReleasedOnContinue()
+    {
+        using var vm = scripts.Open();
+        Assert.Equal(1122, vm.Call("guard"));
     }
 
     [Fact]
