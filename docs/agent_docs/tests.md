@@ -24,6 +24,17 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Executi
 | 宿主参数错误 | 检查 `ArgumentException`，随后在同一实例上成功调用有效入口 |
 | 执行期 trap | 检查 `TrapException`。宿主生命周期用例再检查关闭后的 `ObjectDisposedException`。直接测试 C 导出时独立创建 Store |
 
+## 泛型与跨模块实例
+
+[GenericTests.cs](../../tests/GenericTests.cs) 使用真实的引用生成、Wasm 编译与宿主执行路径。用 `dotnet test tests/SynmerScript.Tests.csproj --filter GenericTests` 单独执行。
+
+| 契约 | 用例及验证点 |
+|---|---|
+| FE-109、BE-301 | `SpecializeTypesAndInferredMethods` 覆盖嵌套类型实参、结构体复制、泛型类中的泛型方法、虚调用、类型推断、ref 交换和 new 约束。`ConstraintsDefaultsAndRecursiveCalls` 覆盖接口约束、默认值和同实参递归 |
+| FE-109、BE-106 | `RejectInvalidSpecialization` 检查约束、无效实例、发布参数和扩大类型的递归。前端拒绝用例见 FE-109 |
+| BE-501、BE-502 | `ClosedExportsWithoutSources`、`PublicSignaturesExportClosedTypes` 验证预实例化、签名自动导出及缺源码诊断。`SourcePackageAndBinaryExportsCanCoexist` 核对二进制优先和源码摘要。`PublishedBodyUsesOriginalPrivateState` 验证源码实例化保持原始字段归属。`OverrideThroughNonGenericLibraryBase` 检查经非泛型中间类和接口继承的封闭泛型槽位 |
+| RT-209、RT-312 | `SiblingsShareIdentityDispatchAndStaticRoots` 验证兄弟模块的类型判断、接口派发、派生类重写、静态计数、不同模块同名实参的隔离与 GC 保活。[LoaderTests.cs](../../tests/LoaderTests.cs) 的 `ConflictingGenericInstance` 拒绝摘要、布局和静态区冲突 |
+
 ## 前端
 
 ### 声明、表达式与诊断
@@ -35,7 +46,7 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Executi
 | 契约 | 用例及验证点 |
 |---|---|
 | FE-101、FE-102、FE-103、FE-107 | `MultipleFilesShareNamesAndConstants` 跨文件绑定两种命名空间、全局导入、静态导入、别名与嵌套枚举，条件编译选中结果 11。未导出的公开方法不能调用。拒绝覆盖两种诊断指令 |
-| FE-104、FE-105、FE-106、FE-108、FE-109 | 拒绝顶级语句、partial、file、Flags 和用户泛型。`ModuleTests.InvalidCompilerOptions` 拒绝传入项目文件。`StaticBytesAndArrayStride` 接受内联数组特性 |
+| FE-104、FE-105、FE-106、FE-108、FE-109 | 拒绝顶级语句、partial、file、Flags、泛型虚方法、泛型接口方法、变体与不满足约束的类型。`ModuleTests.InvalidCompilerOptions` 拒绝传入项目文件。`StaticBytesAndArrayStride` 接受内联数组特性 |
 | FE-201、FE-202、FE-205、FE-206 | `IntegerResults`、`FloatingPointAndMath`、`MultipleFilesShareNamesAndConstants`、`CallsAndCopies` 验证标量、枚举、类型推断、两种 default 及命名常量。拒绝未赋值局部量和含禁用运算的常量 |
 | FE-203、FE-204、FE-208、FE-209、FE-210、FE-211、FE-212 | 拒绝 char、decimal、两种本机整数、字符串、nameof、可空值、空值抑制与合并、元组、object、装箱比较和 sizeof |
 | FE-207、FE-213、FE-214 | `CallsAndCopies` 检查引用身份，`MultipleFilesShareNamesAndConstants` 检查别名。拒绝同布局异名结构体的隐式赋值，逐项验证 CS8600、CS8601、CS8602、CS8603、CS8604、CS8618、CS8625 |

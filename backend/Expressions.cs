@@ -11,9 +11,10 @@ partial class FunctionEmitter
         var type = op.Type;
         if (type == null && op.ConstantValue is { HasValue: true, Value: null }) return I32(0);
         if (type == null) throw Error(op.Syntax, $"Expected a value, got '{op.Kind}'.");
+        type = Closed(type);
         if (type.SpecialType != System_Void) compiler.RequireType(type, op.Syntax, allowView: true);
         if (op.ConstantValue.HasValue)
-            return Constants.Check(compiler, op, executable: true)
+            return Constants.Check(compiler, op, binding, executable: true)
                 ? Constant(Scalar(type), op.ConstantValue.Value) : "(unreachable)";
 
         string value = op switch
@@ -24,7 +25,8 @@ partial class FunctionEmitter
             IPropertyReferenceOperation { Property.IsIndexer: false } p => PropertyGet(p),
             _ when IsLocation(op) => Read(Location(op)),
             IDefaultValueOperation => Default(type),
-            IObjectCreationOperation creation => Create(creation),
+            ITypeParameterObjectCreationOperation parameter => Create(parameter, parameter.Initializer),
+            IObjectCreationOperation creation => Create(creation, creation.Initializer),
             IInvocationOperation call => Invoke(call),
             IConversionOperation conversion => Convert(conversion),
             IIsTypeOperation test => IsInstance(test.ValueOperand, test.TypeOperand),
@@ -56,11 +58,12 @@ partial class FunctionEmitter
     {
         if (op.Conversion.IsIdentity) return Value(op.Operand);
         if (op.Operand is IDefaultValueOperation && (op.Operand.Type == null ||
-            SymbolEqualityComparer.Default.Equals(op.Type, op.Operand.Type))) return Default(op.Type!);
+            SymbolEqualityComparer.Default.Equals(op.Type, op.Operand.Type))) return Default(Closed(op.Type!));
         if (compiler.IsView(op.Type)) return View(op);
         if (op.OperatorMethod != null || op.Operand.Type == null)
             throw Error(op.Syntax, $"Unsupported conversion to '{op.Type}'.");
-        if (op.Conversion.IsReference && op.Type is INamedTypeSymbol { IsReferenceType: true } target)
+        if ((op.Conversion.IsReference || op.Operand.Type is ITypeParameterSymbol || op.Type is ITypeParameterSymbol) &&
+            Closed(op.Type!) is INamedTypeSymbol { IsReferenceType: true } target && Closed(op.Operand.Type).IsReferenceType)
         {
             var value = Value(op.Operand);
             if (op.Conversion.IsImplicit) return value;
@@ -72,13 +75,13 @@ partial class FunctionEmitter
                 : $"(if {reference} (then (if (i32.eqz {match}) (then unreachable)))) {reference}";
             return Block("i32", $"(local.set {temp} {value}) {cast}");
         }
-        return ConvertValue(Scalar(op.Operand.Type), Scalar(op.Type!), Value(op.Operand), op.IsChecked, op.Syntax);
+        return ConvertValue(Scalar(Closed(op.Operand.Type)), Scalar(Closed(op.Type!)), Value(op.Operand), op.IsChecked, op.Syntax);
     }
 
     string IsInstance(IOperation operand, ITypeSymbol target, ILocalSymbol? local = null)
     {
-        if (target is not INamedTypeSymbol { IsReferenceType: true } type ||
-            !compiler.Layouts.Types.ContainsKey(type) || operand.Type?.IsValueType == true)
+        if (Closed(target) is not INamedTypeSymbol { IsReferenceType: true } type ||
+            !compiler.Layouts.Types.ContainsKey(type) || operand.Type != null && Closed(operand.Type).IsValueType)
             throw Error(operand.Syntax, "Type tests require script classes or interfaces.");
         var value = Value(operand);
         if (local == null) return $"(call {module.Runtime("ss_is")} {value} {module.TypeId(type)})";
@@ -96,14 +99,17 @@ partial class FunctionEmitter
             (left.Type?.IsReferenceType == true || right.Type?.IsReferenceType == true))
         {
             // Roslyn may insert implicit object conversions for built-in reference equality.
-            static IOperation Unwrap(IOperation value) => value is IConversionOperation
-                { IsImplicit: true, Type.SpecialType: System_Object } c ? c.Operand : value;
+            string ReferenceOperand(IOperation value)
+            {
+                if (value is IConversionOperation { IsImplicit: true, Type.SpecialType: System_Object } conversion)
+                    value = conversion.Operand;
+                if (value.Type != null && Closed(value.Type) is { IsValueType: true } type)
+                    throw Error(op.Syntax, $"Reference equality would require boxing '{type}'.");
+                return Value(value);
+            }
+
             var code = op.OperatorKind == BinaryOperatorKind.Equals ? "eq" : "ne";
-            left = Unwrap(left);
-            right = Unwrap(right);
-            if (left.Type?.IsValueType == true || right.Type?.IsValueType == true)
-                throw Error(op.Syntax, "Expected reference identity comparison.");
-            return $"(i32.{code} {Value(left)} {Value(right)})";
+            return $"(i32.{code} {ReferenceOperand(left)} {ReferenceOperand(right)})";
         }
         var a = Value(left);
         var b = Value(right);

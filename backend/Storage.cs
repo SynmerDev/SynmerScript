@@ -31,7 +31,7 @@ partial class FunctionEmitter
 
     string Declare(ILocalSymbol variable, SyntaxNode site, string? initialValue)
     {
-        var type = variable.Type;
+        var type = Closed(variable.Type);
         compiler.RequireType(type, site, allowView: true);
         if (variable.RefKind != RefKind.None) throw Error(site, "Ref locals are unsupported.");
         if (variable.IsConst) return "";
@@ -92,21 +92,22 @@ partial class FunctionEmitter
             case ILocalReferenceOperation local: return variables[local.Local];
             case IParameterReferenceOperation p: return variables[p.Parameter];
             case IInstanceReferenceOperation instance:
-                return new(instance.Type!, Receiver(instance));
+                return new(Closed(instance.Type!), Receiver(instance));
             case IFieldReferenceOperation field:
-                if (!compiler.Layouts.Offsets.TryGetValue(field.Field, out int offset))
+                var symbol = binding.Member(field.Field);
+                if (!compiler.Layouts.Offsets.TryGetValue(symbol, out int offset))
                     throw Error(op.Syntax, $"Unsupported field '{field.Field}'.");
                 string address;
-                if (field.Instance == null) address = module.StaticBase(field.Field.ContainingAssembly);
-                else if (field.Instance.Type!.IsReferenceType)
+                if (field.Instance == null) address = module.StaticBase(symbol.ContainingType);
+                else if (Closed(field.Instance.Type!).IsReferenceType)
                 {
                     address = NonNull(Value(field.Instance));
                     if (owner != null) address = $"(local.tee {owner} {address})";
                 }
                 else address = StorageAddress(field.Instance, owner);
-                return new(field.Field.Type, Add(address, offset));
+                return new(symbol.Type, Add(address, offset));
             case IInlineArrayAccessOperation inline:
-                var layout = compiler.Layouts.Types[(INamedTypeSymbol)inline.Instance.Type!];
+                var layout = compiler.Layouts.Types[(INamedTypeSymbol)Closed(inline.Instance.Type!)];
                 return Element(op, StorageAddress(inline.Instance, owner), I32(layout.Length), inline.Argument);
             case IPropertyReferenceOperation { Property.IsIndexer: true } index
                 when compiler.IsView(index.Instance?.Type):
@@ -132,7 +133,7 @@ partial class FunctionEmitter
             throw Error(index.Syntax, "Indices must be int.");
         var start = Temp("i32");
         var i = Temp("i32");
-        var type = op.Type!;
+        var type = Closed(op.Type!);
         var location = Block("i32", $"""
             (local.set {start} {data})
             (local.set {i} {Value(index)})
@@ -146,10 +147,10 @@ partial class FunctionEmitter
     {
         var input = conversion.Operand;
         if (compiler.IsView(input.Type)) return Value(input);
-        if (input.Type is not INamedTypeSymbol named || !compiler.Layouts.Types.TryGetValue(named, out var layout)
+        if (Closed(input.Type!) is not INamedTypeSymbol named || !compiler.Layouts.Types.TryGetValue(named, out var layout)
             || layout.Length == 0 || !IsLocation(input))
             throw Error(input.Syntax, "Views require inline array storage or another view.");
-        var slot = Allocate(conversion.Type!);
+        var slot = Allocate(Closed(conversion.Type!));
         var owner = Temp("i32");
         return Block("i32", $"""
             (local.set {owner} (i32.const 0))

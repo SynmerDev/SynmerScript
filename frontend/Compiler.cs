@@ -8,7 +8,7 @@ namespace SynmerScript;
 
 internal sealed class CompileException(string message) : Exception(message);
 
-internal sealed class Compiler
+internal sealed partial class Compiler
 {
     public CSharpCompilation Compilation { get; }
     public List<INamedTypeSymbol> Types { get; } = [];
@@ -21,31 +21,56 @@ internal sealed class Compiler
     readonly INamedTypeSymbol? span;
     readonly INamedTypeSymbol? readOnlySpan;
 
-    public Compiler(string name, IEnumerable<string> files, IReadOnlyList<ScriptReference> references)
+    public Compiler(string name, IEnumerable<string> files, IReadOnlyList<ScriptReference> references, List<string> instances)
     {
         var options = new CSharpParseOptions(LanguageVersion.CSharp12);
         var trees = files.Select(path => CSharpSyntaxTree.ParseText(File.ReadAllText(path), options, path));
         var core = MetadataReference.CreateFromFile(Path.Combine(AppContext.BaseDirectory, "refs", "System.Runtime.dll"));
         var memory = MetadataReference.CreateFromFile(Path.Combine(AppContext.BaseDirectory, "refs", "System.Memory.dll"));
         string[] nullability = ["CS8600", "CS8601", "CS8602", "CS8603", "CS8604", "CS8618", "CS8625"];
-        Compilation = CSharpCompilation.Create(name, trees, [core, memory, .. references.Select(r => r.Assembly)],
-            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary,
-                nullableContextOptions: NullableContextOptions.Enable, deterministic: true,
-                specificDiagnosticOptions: nullability.ToDictionary(id => id, _ => ReportDiagnostic.Error)));
-        CheckDiagnostics(Compilation.GetDiagnostics());
+        var settings = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary,
+            nullableContextOptions: NullableContextOptions.Enable, deterministic: true,
+            specificDiagnosticOptions: nullability.ToDictionary(id => id, _ => ReportDiagnostic.Error));
         var modules = new Dictionary<string, Dependency>(StringComparer.OrdinalIgnoreCase);
         foreach (var reference in references)
         {
             var id = reference.Identity;
-            if (Compilation.GetAssemblyOrModuleSymbol(reference.Assembly) is not IAssemblySymbol assembly ||
-                assembly.Name != id.Module || name.Equals(id.Module, StringComparison.OrdinalIgnoreCase) ||
-                !modules.TryAdd(id.Module, id))
+            if (name.Equals(id.Module, StringComparison.OrdinalIgnoreCase) || !modules.TryAdd(id.Module, id))
                 throw new CompileException($"Invalid or duplicate module '{id.Module}'.");
-            References.Add(assembly, reference);
         }
         foreach (var dependency in references.SelectMany(r => r.Interface.Dependencies))
             if (modules.GetValueOrDefault(dependency.Module) != dependency)
                 throw new CompileException($"Missing or mismatched --reference for '{dependency.Module}'.");
+
+        // Bind published source in its original assembly, with exactly its declared dependencies.
+        var byName = references.ToDictionary(r => r.Identity.Module);
+        var images = new Dictionary<string, MetadataReference>();
+        MetadataReference Image(ScriptReference reference)
+        {
+            string owner = reference.Identity.Module;
+            if (images.TryGetValue(owner, out var known)) return known;
+            MetadataReference image = reference.Assembly;
+            if (reference.Sources != null)
+            {
+                var source = reference.Sources.Select((text, i) => CSharpSyntaxTree.ParseText(text, options, $"{owner}/{i}.cs"));
+                var dependencies = reference.Interface.Dependencies.Select(d => Image(byName[d.Module]));
+                var library = CSharpCompilation.Create(owner, source, [core, memory, .. dependencies], settings);
+                CheckDiagnostics(library.GetDiagnostics());
+                foreach (var tree in library.SyntaxTrees) models.Add(tree, library.GetSemanticModel(tree));
+                image = library.ToMetadataReference();
+            }
+            images.Add(owner, image);
+            return image;
+        }
+        Compilation = CSharpCompilation.Create(name, trees, [core, memory, .. references.Select(Image)], settings);
+        CheckDiagnostics(Compilation.GetDiagnostics());
+        foreach (var reference in references)
+        {
+            if (Compilation.GetAssemblyOrModuleSymbol(Image(reference)) is not IAssemblySymbol assembly ||
+                assembly.Name != reference.Identity.Module)
+                throw new CompileException($"Invalid or duplicate module '{reference.Identity.Module}'.");
+            References.Add(assembly, reference);
+        }
         var system = (IAssemblySymbol)Compilation.GetAssemblyOrModuleSymbol(core)!;
         MathF = system.GetTypeByMetadataName("System.MathF");
         span = system.GetTypeByMetadataName("System.Span`1");
@@ -72,11 +97,20 @@ internal sealed class Compiler
                             || type.Modifiers.Any(SyntaxKind.PartialKeyword) || type.Modifiers.Any(SyntaxKind.FileKeyword))
                             throw Error(type, "Expected a single class, struct, enum or interface declaration.");
                         var symbol = model.GetDeclaredSymbol(type)!;
-                        if (symbol.IsGenericType || symbol.IsRefLikeType)
-                            throw Error(type, "Generics and ref structs are unsupported.");
+                        if (symbol.IsRefLikeType || symbol.ContainingType?.IsGenericType == true ||
+                            symbol.TypeParameters.Any(p => p.Variance != VarianceKind.None))
+                            throw Error(type, "Unsupported ref structs, types nested in generic types or variance.");
                         if (symbol.IsValueType && !symbol.Interfaces.IsEmpty)
                             throw Error(type, "Only classes can implement interfaces. Struct boxing is unsupported.");
-                        Types.Add(symbol);
+                        if (symbol.Arity != 0) HasGenerics = true;
+                        else Types.Add(symbol);
+                        break;
+                    case MethodDeclarationSyntax { TypeParameterList: not null } declaration:
+                        HasGenerics = true;
+                        var generic = model.GetDeclaredSymbol(declaration)!;
+                        if (WasmModule.Virtual(generic) || !generic.ExplicitInterfaceImplementations.IsEmpty)
+                            throw Error(declaration, "Generic virtual and interface methods are unsupported.");
+                        CheckMethod(generic);
                         break;
                     case AttributeSyntax attr:
                         var attribute = model.GetSymbolInfo(attr).Symbol?.ContainingType;
@@ -110,6 +144,7 @@ internal sealed class Compiler
                 }
             }
         }
+        Specialize(instances);
         Layouts = new Layouts(this);
         foreach (var value in constants) Constants.Check(this, value);
         foreach (var type in Types)
@@ -126,28 +161,32 @@ internal sealed class Compiler
                     throw Error(Site(member), "Volatile fields are unsupported.");
                 if (member is IFieldSymbol { IsConst: true } constant)
                     RequireType(constant.Type, Site(constant));
-                if (member is not IMethodSymbol method || type.TypeKind == TypeKind.Enum) continue;
-                if (method.IsImplicitlyDeclared && (method.MethodKind == MethodKind.StaticConstructor || type.IsValueType))
-                    continue;
-                if (method.MethodKind is not (MethodKind.Ordinary or MethodKind.ExplicitInterfaceImplementation or
-                    MethodKind.Constructor or MethodKind.PropertyGet or MethodKind.PropertySet) ||
-                    method.IsGenericMethod || method.IsAsync || method.IsExtern ||
-                    method.IsOverride && method.OverriddenMethod?.ContainingType.SpecialType != SpecialType.None ||
-                    method.IsVararg || method.IsExtensionMethod || method.RefKind != RefKind.None ||
-                    method.IsPartialDefinition || method.PartialDefinitionPart != null ||
-                    method.MethodKind == MethodKind.Constructor && type.IsValueType && method.Parameters.IsEmpty)
-                    throw Error(Site(method), $"Unsupported method declaration '{method}'.");
-                if (!method.ReturnsVoid) RequireType(method.ReturnType, Site(method));
-                foreach (var p in method.Parameters)
-                {
-                    RequireType(p.Type, Site(p), allowView: p.RefKind == RefKind.None);
-                    if (p.IsParams || p.RefKind == RefKind.RefReadOnlyParameter ||
-                        (p.RefKind != RefKind.None && !p.Type.IsValueType))
-                        throw Error(Site(p), "Only synchronous ref/in/out value parameters are supported.");
-                }
-                Methods.Add(method, "$f" + Methods.Count);
             }
         }
+        foreach (var method in Methods.Keys)
+        {
+            CheckMethod(method);
+            if (!method.ReturnsVoid) RequireType(method.ReturnType, Site(method));
+            foreach (var p in method.Parameters)
+            {
+                RequireType(p.Type, Site(p), allowView: p.RefKind == RefKind.None);
+                if (p.IsParams || p.RefKind == RefKind.RefReadOnlyParameter ||
+                    (p.RefKind != RefKind.None && !p.Type.IsValueType))
+                    throw Error(Site(p), "Only synchronous ref/in/out value parameters are supported.");
+            }
+        }
+    }
+
+    static void CheckMethod(IMethodSymbol method)
+    {
+        if (method.MethodKind is not (MethodKind.Ordinary or MethodKind.ExplicitInterfaceImplementation or
+            MethodKind.Constructor or MethodKind.PropertyGet or MethodKind.PropertySet) ||
+            method.IsAsync || method.IsExtern ||
+            method.IsOverride && method.OverriddenMethod?.ContainingType.SpecialType != SpecialType.None ||
+            method.IsVararg || method.IsExtensionMethod || method.RefKind != RefKind.None ||
+            method.IsPartialDefinition || method.PartialDefinitionPart != null ||
+            method.MethodKind == MethodKind.Constructor && method.ContainingType.IsValueType && method.Parameters.IsEmpty)
+            throw Error(Site(method), $"Unsupported method declaration '{method}'.");
     }
 
     public SemanticModel Model(SyntaxNode site) => models[site.SyntaxTree];

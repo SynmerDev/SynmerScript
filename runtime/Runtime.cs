@@ -53,13 +53,13 @@ public sealed class Runtime : IDisposable
             memory = new Memory(store, initialPages, maxPages);
             using var rt = Module.FromFile(engine, runtimePath ?? Path.Combine(AppContext.BaseDirectory, "synmer.wasm"));
             runtime = new Instance(store, rt, memory);
-            int count = ordered.Sum(m => m.Manifest.GetProperty("types").GetArrayLength());
-            Export(runtime, "ss_init").Invoke(count, hostCapacity, workCapacity, stackBytes, maxPages);
+            var generics = new GenericInstances(ordered);
+            Export(runtime, "ss_init").Invoke(generics.TypeCount, hostCapacity, workCapacity, stackBytes, maxPages);
             int globalId = 0;
             var tables = new VirtualTables();
             foreach (var item in ordered)
             {
-                int address = Register(item, ref globalId, tables);
+                int address = Register(item, ref globalId, tables, generics);
                 if (item == scripts[0]) StaticBase = (uint)address;
             }
             Link(ordered, tables);
@@ -79,7 +79,7 @@ public sealed class Runtime : IDisposable
     static Function Export(Instance instance, string name) => instance.GetFunction(name)
         ?? throw new InvalidDataException($"Missing export '{name}'.");
 
-    int Register(ScriptModule item, ref int globalId, VirtualTables tables)
+    int Register(ScriptModule item, ref int globalId, VirtualTables tables, GenericInstances generics)
     {
         var reserve = Export(runtime, "ss_reserve");
         int Reserve(int bytes) => (int)reserve.Invoke(bytes)!;
@@ -106,8 +106,20 @@ public sealed class Runtime : IDisposable
         foreach (var type in types.EnumerateArray())
         {
             int id = type.GetProperty("id").GetInt32();
-            if (id < 1 || id > types.GetArrayLength() || !item.Symbols.TryAdd($"type_{id}", Constant(++globalId)))
+            if (id < 1 || id > types.GetArrayLength() || item.Symbols.ContainsKey($"type_{id}"))
                 throw new InvalidDataException($"Invalid type ID {id} in {item.Name}.");
+            if (generics.Aliases.TryGetValue((item, id), out var source))
+            {
+                item.Symbols.Add($"type_{id}", source.Module.Symbols[$"type_{source.Id}"]);
+                if (source.Module.Symbols.TryGetValue($"generic_static_{source.Id}", out var shared))
+                    item.Symbols.Add($"generic_static_{id}", shared);
+                tables.Alias(item, id, source.Module, source.Id);
+                continue;
+            }
+            item.Symbols.Add($"type_{id}", Constant(++globalId));
+            if (type.TryGetProperty("generic", out var generic) && generic.ValueKind == JsonValueKind.Object &&
+                generic.GetProperty("statics") is { ValueKind: JsonValueKind.Object } storage)
+                RegisterStorage($"generic_static_{id}", storage.GetProperty("layout"), storage.GetProperty("data"));
             if (type.TryGetProperty("kind", out var kind) && kind.GetString() == "interface")
             {
                 tables.RegisterInterface(item, id, globalId, type.GetProperty("interfaceMethods"));
@@ -132,23 +144,27 @@ public sealed class Runtime : IDisposable
             }
         }
 
-        var statics = item.Manifest.GetProperty("statics");
-        int size = statics.GetProperty("size").GetInt32();
-        var roots = statics.GetProperty("references");
-        var data = item.Manifest.GetProperty("data").GetBytesFromBase64();
-        if ((uint)size > data.Length) throw new InvalidDataException($"Invalid static size in {item.Name}.");
-        foreach (var root in roots.EnumerateArray())
+        return RegisterStorage("static_base", item.Manifest.GetProperty("statics"), item.Manifest.GetProperty("data"));
+
+        int RegisterStorage(string symbol, JsonElement statics, JsonElement initial)
         {
-            int offset = root.GetInt32();
-            if (offset < 0 || offset > size - 4 || BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(offset)) != 0)
-                throw new InvalidDataException($"Invalid static root in {item.Name}.");
+            int size = statics.GetProperty("size").GetInt32();
+            var roots = statics.GetProperty("references");
+            var data = initial.GetBytesFromBase64();
+            if ((uint)size > data.Length) throw new InvalidDataException($"Invalid static size in {item.Name}.");
+            foreach (var root in roots.EnumerateArray())
+            {
+                int offset = root.GetInt32();
+                if (offset < 0 || offset > size - 4 || BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(offset)) != 0)
+                    throw new InvalidDataException($"Invalid static root in {item.Name}.");
+            }
+            int address = Reserve(data.Length);
+            data.CopyTo(memory.GetSpan((uint)address, data.Length));
+            item.Symbols.Add(symbol, Constant(address));
+            if (roots.GetArrayLength() > 0)
+                Export(runtime, "ss_static_roots").Invoke(address, roots.GetArrayLength(), Offsets(roots));
+            return address;
         }
-        int address = Reserve(data.Length);
-        data.CopyTo(memory.GetSpan((uint)address, data.Length));
-        item.Symbols.Add("static_base", Constant(address));
-        if (roots.GetArrayLength() > 0)
-            Export(runtime, "ss_static_roots").Invoke(address, roots.GetArrayLength(), Offsets(roots));
-        return address;
     }
 
     void Link(List<ScriptModule> ordered, VirtualTables tables)

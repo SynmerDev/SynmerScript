@@ -7,8 +7,27 @@ internal static class Constants
 {
     // Folding skips normal expression lowering. Check the operands here, but
     // check named constants' initializers once at their declaration.
-    public static bool Check(Compiler compiler, IOperation value, bool executable = false)
+    public static bool Check(Compiler compiler, IOperation value, Substitution? binding = null, bool executable = false)
     {
+        ITypeSymbol Closed(ITypeSymbol type) => binding?.Type(type) ?? type;
+
+        void CheckType(ITypeSymbol type, SyntaxNode site, IFieldSymbol? constant = null)
+        {
+            // Declaration initializers can refer to open types before any layout exists.
+            if (binding == null && type is INamedTypeSymbol { IsGenericType: true } generic &&
+                compiler.IsScriptSymbol(generic))
+            {
+                foreach (var argument in generic.TypeArguments)
+                    if (argument is not ITypeParameterSymbol) CheckType(argument, site);
+                return;
+            }
+
+            type = Closed(type);
+            if (constant == null) compiler.RequireType(type, site);
+            else if (Compiler.Scalar(type) == SpecialType.None && !compiler.Layouts.Types.ContainsKey((INamedTypeSymbol)type))
+                throw Compiler.Error(site, $"Unsupported constant '{constant}'.");
+        }
+
         bool canFold = true;
         foreach (var op in value.DescendantsAndSelf())
         {
@@ -18,18 +37,16 @@ internal static class Constants
                 {
                     IsImplicit: true, Type.SpecialType: SpecialType.System_Object,
                     Parent: IBinaryOperation { OperatorKind: BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals }
-                } conversion && conversion.Operand.Type?.IsValueType != true)
+                } conversion && (conversion.Operand.Type == null || !Closed(conversion.Operand.Type).IsValueType))
                 continue;
 
-            if (op != value && op.Type is { } type)
-                compiler.RequireType(type, op.Syntax);
+            if (op != value && op.Type is { } type && !(op is IDefaultValueOperation && type is ITypeParameterSymbol))
+                CheckType(type, op.Syntax);
 
             switch (op)
             {
                 case IFieldReferenceOperation field:
-                    var owner = field.Field.ContainingType;
-                    if (Compiler.Scalar(owner) == SpecialType.None && !compiler.Layouts.Types.ContainsKey(owner))
-                        throw Compiler.Error(op.Syntax, $"Unsupported constant '{field.Field}'.");
+                    CheckType(field.Field.ContainingType, op.Syntax, field.Field);
                     break;
                 case IBinaryOperation { OperatorKind: BinaryOperatorKind.Remainder,
                     Type.SpecialType: SpecialType.System_Single or SpecialType.System_Double }:

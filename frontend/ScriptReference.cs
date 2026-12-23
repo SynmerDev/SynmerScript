@@ -11,16 +11,18 @@ internal sealed record InterfaceTarget(int? Slot, string? Function);
 internal sealed record InterfaceMap(TypeReference Interface, InterfaceTarget?[] Targets);
 internal sealed record ClassInfo(TypeReference? Base, bool IsAbstract, int SlotCount, VirtualMethod[] Methods,
     InterfaceMap[] Interfaces);
+internal sealed record GenericStorage(TypeLayout Layout, byte[] Data);
+internal sealed record GenericInstance(string Key, string Definition, bool Exported, GenericStorage? Statics);
 internal sealed record TypeDefinition(int Id, string Name, string MetadataName, string Kind,
-    string? Underlying, TypeLayout Layout, ClassInfo? Class, VirtualMethod[]? InterfaceMethods)
+    string? Underlying, TypeLayout Layout, ClassInfo? Class, VirtualMethod[]? InterfaceMethods, GenericInstance? Generic = null)
 {
     public static string MetadataNameOf(INamedTypeSymbol type) => type.ContainingType != null
         ? MetadataNameOf(type.ContainingType) + "+" + type.MetadataName
-        : type.ToDisplayString(Layouts.FullName);
+        : (type.ContainingNamespace.IsGlobalNamespace ? "" : type.ContainingNamespace.ToDisplayString() + ".") + type.MetadataName;
 }
 
 internal sealed record ScriptInterface(int Abi, string Module, string ReferenceSha256, Dependency[] Dependencies,
-    TypeDefinition[] Types, TypeLayout Statics, Dictionary<string, string> Links);
+    TypeDefinition[] Types, TypeLayout Statics, Dictionary<string, string> Links, string? SourceSha256);
 
 // Development inputs are generated together. Bind the exact reference image to the layout used by codegen.
 internal sealed class ScriptReference
@@ -29,6 +31,7 @@ internal sealed class ScriptReference
     public static string Digest(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
 
     public MetadataReference Assembly { get; }
+    public string[]? Sources { get; }
     public ScriptInterface Interface { get; }
     public Dependency Identity { get; }
 
@@ -39,9 +42,18 @@ internal sealed class ScriptReference
         byte[] image = File.ReadAllBytes(path);
         byte[] bytes = File.ReadAllBytes(path[..^8] + ".json");
         var api = JsonSerializer.Deserialize<ScriptInterface>(bytes, Json);
-        if (api is not { Abi: 2 or 3, Module.Length: > 0, Types: not null, Statics: not null,
+        if (api is not { Abi: 2 or 3 or 4, Module.Length: > 0, Types: not null, Statics: not null,
             Dependencies: not null, Links: not null } || api.ReferenceSha256 != Digest(image))
             throw new CompileException($"Mismatched reference assembly or incompatible manifest for '{path}'.");
+        string package = path[..^8] + ".sources.json";
+        if (api.SourceSha256 != null && File.Exists(package))
+        {
+            var source = File.ReadAllBytes(package);
+            if (Digest(source) != api.SourceSha256)
+                throw new CompileException($"Mismatched source package for '{api.Module}'.");
+            Sources = JsonSerializer.Deserialize<string[]>(source)
+                ?? throw new CompileException($"Invalid source package for '{api.Module}'.");
+        }
         Interface = api;
         Identity = new(api.Module, Digest(bytes));
         Assembly = MetadataReference.CreateFromImage(image);

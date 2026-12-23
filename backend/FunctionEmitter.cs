@@ -11,6 +11,8 @@ internal sealed partial class FunctionEmitter
     readonly WasmModule module;
     readonly Compiler compiler;
     readonly IMethodSymbol method;
+    readonly Substitution binding;
+    ITypeSymbol Closed(ITypeSymbol type) => binding.Type(type);
     readonly Dictionary<ISymbol, Slot> variables = new(SymbolEqualityComparer.Default);
     readonly HashSet<ISymbol> addressTaken = new(SymbolEqualityComparer.Default);
     readonly List<string> locals = [];
@@ -24,6 +26,7 @@ internal sealed partial class FunctionEmitter
         this.module = module;
         this.compiler = module.Compiler;
         this.method = method;
+        binding = new(method.ContainingType, method);
     }
 
     static Exception Error(SyntaxNode site, string message) => Compiler.Error(site, message);
@@ -98,16 +101,17 @@ internal sealed partial class FunctionEmitter
         bool aggregateResult = Aggregate(method.ReturnType);
         foreach (var p in method.Parameters)
         {
+            var parameter = method.OriginalDefinition.Parameters[p.Ordinal];
             var name = "$p" + p.Ordinal;
             bool address = p.RefKind != RefKind.None || Aggregate(p.Type);
-            if (address) variables.Add(p, new(p.Type, Get(name)));
-            else if (p.Type.IsReferenceType || addressTaken.Contains(p))
+            if (address) variables.Add(parameter, new(p.Type, Get(name)));
+            else if (p.Type.IsReferenceType || addressTaken.Contains(parameter))
             {
                 var slot = Allocate(p.Type, temporary: false);
-                variables.Add(p, slot);
+                variables.Add(parameter, slot);
                 code.AppendLine(Store(slot, Get(name)));
             }
-            else variables.Add(p, new(p.Type, name, Local: true));
+            else variables.Add(parameter, new(p.Type, name, Local: true));
         }
         if (!method.ReturnsVoid && !aggregateResult)
         {
@@ -134,7 +138,7 @@ internal sealed partial class FunctionEmitter
     void EmitConstructor(StringBuilder code, IInvocationOperation? initializer)
     {
         var type = method.ContainingType;
-        var target = initializer?.TargetMethod;
+        var target = initializer == null ? null : binding.Method(initializer.TargetMethod);
         // Only the constructor that eventually calls base runs this class's field initializers.
         if (!SymbolEqualityComparer.Default.Equals(target?.ContainingType, type))
             EmitInitializers(code);
@@ -148,7 +152,7 @@ internal sealed partial class FunctionEmitter
         {
             // A synthesized constructor has no syntax operation. Roslyn has already checked base().
             target = parent.InstanceConstructors
-                .Where(c => c.Parameters.All(p => p.IsOptional) && compiler.Compilation.IsSymbolAccessibleWithin(c, type))
+                .Where(c => c.Parameters.All(p => p.IsOptional) && compiler.Model(Compiler.Site(type)).Compilation.IsSymbolAccessibleWithin(c, type))
                 .MinBy(c => c.Parameters.Length)!;
             var args = target.Parameters.Select(p =>
             {
@@ -167,7 +171,7 @@ internal sealed partial class FunctionEmitter
         foreach (var variable in declaration.Declaration.Variables)
         {
             if (variable.Initializer is not { } initializer) continue;
-            var field = (IFieldSymbol)model.GetDeclaredSymbol(variable)!;
+            var field = binding.Member((IFieldSymbol)model.GetDeclaredSymbol(variable)!);
             if (field.IsStatic) continue;
             var value = ((IFieldInitializerOperation)model.GetOperation(initializer)!).Value;
             var location = new Slot(field.Type, Add(Get("$this"), compiler.Layouts.Offsets[field]));

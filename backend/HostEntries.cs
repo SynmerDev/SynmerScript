@@ -11,7 +11,8 @@ internal sealed partial class WasmModule
         var lookup = Compiler.Methods.Keys.Where(m => m.DeclaredAccessibility == Accessibility.Public &&
                 (m.MethodKind == MethodKind.Ordinary ||
                  m.MethodKind == MethodKind.Constructor && !m.ContainingType.IsAbstract))
-            .ToLookup(m => $"{m.ContainingType}.{(m.MethodKind == MethodKind.Constructor ? "new" : m.Name)}");
+            .ToLookup(m => $"{m.ContainingType}.{(m.MethodKind == MethodKind.Constructor ? "new" : m.Name)}" +
+                (m.IsGenericMethod ? $"<{string.Join(",", m.TypeArguments)}>" : ""));
         var wrappers = new StringBuilder();
         foreach (var export in exports)
         {

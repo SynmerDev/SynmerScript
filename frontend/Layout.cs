@@ -21,11 +21,13 @@ internal sealed class Layouts
     static readonly TypeLayout DoubleWord = new(8, 8, [], []);
     static readonly TypeLayout Reference = new(4, 4, [0], []);
     public static readonly SymbolDisplayFormat FullName = new(
-        typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces);
+        typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
+        genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters);
 
     public Dictionary<INamedTypeSymbol, TypeLayout> Types { get; } = new(SymbolEqualityComparer.Default);
     public Dictionary<INamedTypeSymbol, TypeDefinition> ImportedTypes { get; } = new(SymbolEqualityComparer.Default);
     public Dictionary<IFieldSymbol, int> Offsets { get; } = new(SymbolEqualityComparer.Default);
+    public Dictionary<INamedTypeSymbol, GenericStorage> GenericStatics { get; } = new(SymbolEqualityComparer.Default);
     public TypeLayout Statics { get; }
     public byte[] InitialData { get; }
 
@@ -36,33 +38,42 @@ internal sealed class Layouts
             var staticsByName = reference.Interface.Statics.Fields.ToDictionary(field => field.Name);
             foreach (var definition in reference.Interface.Types)
             {
+                if (definition.Generic != null) continue;
                 var type = assembly.GetTypeByMetadataName(definition.MetadataName);
-                // Private definitions may be absent from the reference assembly. Their embedded
-                // storage is already included in the size and root map of the declaring layout.
-                if (type == null) continue;
-                if (definition.Kind == "class" && definition.Class?.Methods == null)
-                    throw new CompileException($"Missing class metadata for '{type}'.");
-                if (type.TypeKind == TypeKind.Interface && (definition.Kind != "interface" || definition.InterfaceMethods == null))
-                    throw new CompileException($"Invalid interface metadata for '{type}'.");
-                ImportedTypes.Add(type, definition);
-                Types.Add(type, definition.Layout);
-                var fields = definition.Layout.Fields.ToDictionary(field => field.Name);
-                foreach (var field in type.GetMembers().OfType<IFieldSymbol>())
-                {
-                    if (field.IsConst || field.IsImplicitlyDeclared || !VisibleToDerivedModule(field)) continue;
-                    var slot = field.IsStatic ? staticsByName.GetValueOrDefault(definition.Name + "." + field.Name)
-                        : fields.GetValueOrDefault(field.Name);
-                    if (slot == null || field.Type.ToDisplayString(FullName) != slot.Type)
-                        throw new CompileException($"Layout mismatch for '{field}'.");
-                    Offsets.Add(field, slot.Offset);
-                }
+                if (type != null) Import(type, definition, staticsByName);
+            }
+        }
+        foreach (var (type, import) in compiler.ImportedInstances)
+            Import(type, import.Definition, import.Definition.Generic!.Statics?.Layout.Fields.ToDictionary(f => f.Name) ?? []);
+
+        void Import(INamedTypeSymbol type, TypeDefinition definition, Dictionary<string, FieldLayout> staticsByName)
+        {
+            if (definition.Kind == "class" && definition.Class?.Methods == null)
+                throw new CompileException($"Missing class metadata for '{type}'.");
+            if (type.TypeKind == TypeKind.Interface && (definition.Kind != "interface" || definition.InterfaceMethods == null))
+                throw new CompileException($"Invalid interface metadata for '{type}'.");
+            ImportedTypes.Add(type, definition);
+            Types.Add(type, definition.Layout);
+            var fields = definition.Layout.Fields.ToDictionary(field => field.Name);
+            foreach (var field in type.GetMembers().OfType<IFieldSymbol>())
+            {
+                if (field.IsConst || field.IsImplicitlyDeclared ||
+                    !VisibleToDerivedModule(field) && field.DeclaringSyntaxReferences.IsEmpty) continue;
+                var slot = field.IsStatic ? staticsByName.GetValueOrDefault(definition.Name + "." + field.Name)
+                    : fields.GetValueOrDefault(field.Name);
+                if (slot == null || field.Type.ToDisplayString(FullName) != slot.Type)
+                    throw new CompileException($"Layout mismatch for '{field}'.");
+                Offsets.Add(field, slot.Offset);
             }
         }
 
         var instances = new Dictionary<INamedTypeSymbol, List<IFieldSymbol>>(SymbolEqualityComparer.Default);
         var statics = new List<IFieldSymbol>();
+        var genericFields = new Dictionary<INamedTypeSymbol, List<IFieldSymbol>>(SymbolEqualityComparer.Default);
         foreach (var type in compiler.Types)
         {
+            var shared = type.IsGenericType ? new List<IFieldSymbol>() : statics;
+            var binding = new Substitution(type);
             var fields = new List<IFieldSymbol>();
             instances.Add(type, fields);
             if (Site(type) is not TypeDeclarationSyntax declaration) continue;
@@ -72,19 +83,27 @@ internal sealed class Layouts
                 if (member.Modifiers.Any(SyntaxKind.ConstKeyword)) continue;
                 foreach (var variable in member.Declaration.Variables)
                 {
-                    var field = (IFieldSymbol)model.GetDeclaredSymbol(variable)!;
+                    var field = binding.Member((IFieldSymbol)model.GetDeclaredSymbol(variable)!);
                     if (type.IsValueType && !field.IsStatic && variable.Initializer != null)
                         throw Error(variable.Initializer, "Struct instance fields cannot have initializers.");
-                    (field.IsStatic ? statics : fields).Add(field);
+                    (field.IsStatic ? shared : fields).Add(field);
                 }
             }
+            if (type.IsGenericType && shared.Count > 0) genericFields.Add(type, shared);
         }
 
         foreach (var type in compiler.Types)
             Define(type);
+        foreach (var (type, fields) in genericFields)
+        {
+            var layout = Arrange(fields, isStatic: true);
+            var data = new byte[layout.Size];
+            Initialize(fields, compiler, data);
+            GenericStatics.Add(type, new(layout, data));
+        }
         Statics = Arrange(statics, isStatic: true);
         InitialData = new byte[Statics.Size];
-        Initialize(statics, compiler);
+        Initialize(statics, compiler, InitialData);
 
         TypeLayout Define(INamedTypeSymbol type)
         {
@@ -176,7 +195,7 @@ internal sealed class Layouts
 
     static int Align(int value, int alignment) => (value + alignment - 1) & -alignment;
 
-    void Initialize(List<IFieldSymbol> fields, Compiler compiler)
+    void Initialize(List<IFieldSymbol> fields, Compiler compiler, byte[] bytes)
     {
         foreach (var field in fields)
         {
@@ -191,7 +210,7 @@ internal sealed class Layouts
             if (!value.ConstantValue.HasValue)
                 throw Error(initializer, "Static fields require a constant initializer or default.");
 
-            var data = InitialData.AsSpan(Offsets[field]);
+            var data = bytes.AsSpan(Offsets[field]);
             switch (value.ConstantValue.Value)
             {
                 case null: break;

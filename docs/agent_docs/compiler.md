@@ -34,11 +34,55 @@ dotnet bin/Debug/net8.0/SynmerScript.dll -o Game.wasm --export Game.Score.Sum=Su
 | BE-103 | Binaryen 调用 | 已支持 | `--wasm-opt` 指定工具，默认先找项目内 Windows 版本，再查 PATH。输入为 WAT，开启 bulk memory 与符号扩展。默认 `-O2`，`--no-opt` 用 `-O0`。工具缺失或返回失败导致编译失败 |
 | BE-104 | 目标与内存 | 有限支持 | 单一 wasm32 模块，WAT 导入至少 2 页的 `env.memory`。静态数据由宿主装载。没有 wasm64、多内存或共享线程目标 |
 | BE-105 | 自定义节 | 已支持 | Binaryen 编码后追加名为 `synmer` 的自定义节，节名之后的负载与外部 JSON 逐字节相同。长度为无符号 LEB128 |
-| BE-106 | 清单身份 | 已支持 | 声明接口或引用 ABI 3 模块时生成 `abi=3`，其余模块生成 `abi=2`。`module` 为本模块名，`referenceSha256` 对应引用程序集。`dependencies` 逐个记录显式引用的模块名和其完整清单 SHA-256 |
+| BE-106 | 清单身份 | 已支持 | 声明泛型、发布源码或引用 ABI 4 模块时生成 `abi=4`。其他情况下，声明接口或引用 ABI 3 模块时生成 `abi=3`，其余模块生成 `abi=2`。`module` 为本模块名，`referenceSha256` 对应引用程序集。`dependencies` 逐个记录显式引用的模块名和其完整清单 SHA-256 |
 | BE-107 | 类型清单 | 已支持 | `types` 的局部 ID 从 1 连续分配，基类和所实现的接口先于实现类。保留名称、元数据名、种类、枚举底层类型和布局。`layout.fields` 只列本层声明，`size/alignment/references` 覆盖完整实例。`statics` 单列模块静态区 |
 | BE-108 | 初值与根表拼接 | 已支持 | `data` 为 Base64。前 `statics.size` 字节是静态初值。非空帧根表从 4 字节对齐位置开始，每项为小端 32 位相对偏移。空表使用地址 0 |
 | BE-109 | 运行时导入 | 有限支持 | 按需生成 `synmer.ss_alloc/ss_push/ss_pop/ss_root_get/ss_root_set/ss_is/ss_vtable/ss_interface` 、`math.sinf/cosf` 和 `env.functions`。清单中的脚本链接符号与宿主入口分开记录 |
 | BE-110 | 其他输出目标 | 未支持 | 无可执行的托管 IL 实现、原生代码、源码调试映射或自动生成的 C++ 类型绑定。引用程序集仅供编译期绑定 |
+
+## 泛型编译与发布
+
+[Generics.cs](../../frontend/Generics.cs) 从非泛型声明、方法体、字段初值和 `--instantiate` 指定的实例开始，递归收集封闭类型和泛型调用。类型实参按 Roslyn 绑定结果替换，保留推断出的实参和原定义选择的重载。每个封闭类型生成自身布局、静态区和全部非泛型方法，泛型方法按用到的实参生成。相同实例只处理一次。实例化队列的依赖深度上限为 128。每个模块最多在本地生成 16,384 个封闭泛型类型和泛型方法实例（合计），持续扩大的递归和过长的类型标识会触发编译错误。
+
+例如，以下两个文件分别构建库和使用方。
+
+```csharp
+// Core.cs
+namespace Api;
+public class Box<T> {
+    public T Value;
+    public Box(T value) { Value = value; }
+}
+public static class Util {
+    public static T Id<T>(T value) => value;
+}
+```
+
+```csharp
+// Game.cs
+using Api;
+public static class Game {
+    public static int Run() => Util.Id(new Box<int>(42).Value);
+}
+```
+
+```powershell
+dotnet bin/Debug/net8.0/SynmerScript.dll Core.cs --library --instantiate 'Api.Box<int>' --instantiate 'Api.Util.Id<int>'
+dotnet bin/Debug/net8.0/SynmerScript.dll Game.cs --reference Core.ref.dll --export Game.Run=run
+dotnet runtime/bin/Debug/net8.0/SynmerScript.Host.dll --dependency Core.wasm Game.wasm run
+```
+
+上例输出 `42`。库作者可以选择以下发布方式。
+
+| 选项 | 构建及分发行为 |
+|---|---|
+| `--library` | 自动发布本次构建已生成的可见实例，包括公开 API 签名中用到的封闭类型。开发者需要同名的 `.ref.dll` 和 `.json`，运行时仅需要对应的 Wasm 模块 |
+| `--library --instantiate 'Api.Box<int>'` | 即使本模块没有使用，也生成指定封闭类型。可重复指定，泛型方法用 `'Api.Util.Id<int>'`。要求唯一、可见并满足约束。类型的泛型方法需要单独指定实参，如 `'Api.Box<int>.Pick<long>'`（假设该类型声明了 `Pick<U>`） |
+| `--library --publish-source` | 另写 `Core.sources.json`，内容为**本模块全部输入文件的完整源码**，含注释和私有实现。只想公开部分代码时，可将这些定义放入独立模块。清单记录 `sourceSha256`。源码包放在配套引用旁自动加载，摘要不匹配时拒绝编译。只分发预编译实例时省略该文件 |
+
+两个发布选项可同时使用。编译器先按模块名的序数顺序查找依赖中已导出的实例，再尝试用源码生成。源码按原模块名称和原依赖集绑定，私有辅助函数可以在使用方生成，字段仍属于原类型。缺少可用实例和定义源码时报告 `Missing generic source or exported instance`。主机入口仍需 `--export` 显式选择。
+
+ABI 4 的 `types[].generic` 记录 `key`、声明文本的 SHA-256 摘要 `definition`、可导入标记 `exported` 和可选的 `statics`（布局及初值）。类型标识由定义模块、元数据名和递归限定的实参组成，忽略引用可空标注。泛型成员的链接键包含封闭声明类型、原始文档成员 ID 和方法实参。编译器可以在多个 Wasm 文件中各自生成普通方法体，加载器负责[合并类型与静态状态](runtime.md#模块链接)。
 
 ## 存储与 GC 安全点
 
@@ -53,7 +97,7 @@ dotnet bin/Debug/net8.0/SynmerScript.dll -o Game.wasm --export Game.Score.Sum=Su
 | BE-205 | 帧大小与对齐 | 有限支持 | 每个方法静态分配参数副本、局部量和临时槽，按类型对齐。帧数据超过 16 MiB 编译失败。运行时另计帧头、补齐和调用深度 |
 | BE-206 | 根槽 | 已支持 | 引用参数副本、引用局部量和含引用的内嵌值按偏移登记。后续实参可能分配对象时，先把仍需使用的接收者和引用结果放进受追踪槽 |
 | BE-207 | 根清理 | 有限支持 | 完整表达式结束清理临时根，条件先保存值再清根。离开块、循环、分支时清理相应局部根。无基于最后一次使用的提前释放保证 |
-| BE-208 | 字段取址与空值 | 已支持 | 静态字段使用所属模块的 `static_base` 加偏移。类实例先判空，空引用解引用 trap。嵌套值字段沿原存储累加偏移 |
+| BE-208 | 字段取址与空值 | 已支持 | 普通静态字段使用所属模块的 `static_base` 加偏移，泛型静态字段使用封闭类型的 `generic_static_N` 加偏移。类实例先判空，空引用解引用 trap。嵌套值字段沿原存储累加偏移 |
 | BE-209 | 视图表示 | 有限支持 | 12 字节，偏移 0、4、8 依次为起点、长度和所属对象引用。只有最后一槽参与扫描。栈和静态区的所有者为 0，复制视图保持别名 |
 | BE-210 | 下标访问 | 有限支持 | 内联数组取固定长度，视图读取长度槽。基址与 `int` 下标各求值一次，无符号比较同时拒绝负值和越界，合法地址为起点加下标乘元素步长 |
 | BE-211 | 动态存储表示 | 未支持 | 无可变长数组、字符串、装箱对象和捕获环境的分配或扫描代码 |
@@ -107,7 +151,7 @@ dotnet bin/Debug/net8.0/SynmerScript.dll -o Game.wasm --export Game.Score.Sum=Su
 |---|---|---|---|
 | BE-501 | 脚本库发布 | 已支持 | `--library` 把 `public`、`protected`、`protected internal` 的具体方法、构造器和访问器发布到 `links`，以文档注释成员 ID 区分重载。具体虚方法和非虚接口实现还需要 `link_N` 导出供加载器装配虚表，是否列入 `links` 取决于发布选项和可见性 |
 | BE-502 | 跨模块方法调用 | 有限支持 | `--reference` 可重复。按目标程序集和成员 ID 查找链接名，用 `synmer:模块名` 导入，参数沿用内部 ABI。所需链接缺失时编译失败 |
-| BE-503 | 全局量与字段 | 已支持 | 本模块从 `env` 导入 `static_base` 和 `type_N`，外部从对应模块命名空间导入。按需生成不可变 `i32` 全局量，同一来源与名称复用一个导入 |
+| BE-503 | 全局量与字段 | 已支持 | 本模块从 `env` 导入 `static_base`、`type_N` 和按需提供的 `generic_static_N`，外部从对应模块命名空间导入。按需生成不可变 `i32` 全局量，同一来源与名称复用一个导入 |
 | BE-504 | 入口选择 | 有限支持 | `--export 命名空间.类型.方法=别名` 可重复，省略别名使用完整名称。非抽象类构造器使用 `类型.new`。目标须匹配唯一公开普通方法或构造器。重载歧义、空别名、重名及 `link_` 前缀拒绝 |
 | BE-505 | 入口元数据 | 已支持 | `entries` 以别名为键，记录 `method/instance/constructor/parameters/result/rootResult/handles`。`handles` 对应实际 Wasm 参数，包含接收者和结果根 |
 | BE-506 | 标量入口 | 有限支持 | 布尔只接受 0、1，窄整数和窄枚举按底层范围检查，越界 trap。枚举不检查是否具名。标量按 Wasm 类型直接返回，`void` 无结果 |

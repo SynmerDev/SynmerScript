@@ -103,7 +103,7 @@ internal sealed partial class FunctionEmitter
     {
         if (op.OperatorMethod != null)
             throw Error(op.Syntax, "User-defined unary operators are unsupported");
-        var type = Scalar(op.Type!);
+        var type = Scalar(Closed(op.Type!));
         var wasm = Wasm(type);
         switch (op.OperatorKind)
         {
@@ -127,7 +127,7 @@ internal sealed partial class FunctionEmitter
     {
         if (op.OperatorMethod != null)
             throw Error(op.Syntax, "User-defined binary operators are unsupported");
-        var type = Scalar(op.LeftOperand.Type!);
+        var type = Scalar(Closed(op.LeftOperand.Type!));
         // Comparisons of narrow enums return a bool. Arithmetic on those same
         // enums implicitly converts the result back to the underlying width.
         if (Narrow(type) && op.Type!.SpecialType == System_Boolean)
@@ -139,7 +139,7 @@ internal sealed partial class FunctionEmitter
     {
         if (op.OperatorMethod != null)
             throw Error(op.Syntax, "User-defined increment and decrement are unsupported");
-        var target = Scalar(op.Target.Type!);
+        var target = Scalar(Closed(op.Target.Type!));
         var kind = op.Kind == OperationKind.Increment ? BinaryOperatorKind.Add : BinaryOperatorKind.Subtract;
         return Operation(kind, target, value, Constant(target, 1), op.IsChecked, op.Syntax);
     }
@@ -148,7 +148,7 @@ internal sealed partial class FunctionEmitter
     {
         if (op.OperatorMethod != null)
             throw Error(op.Syntax, "User-defined compound operators are unsupported");
-        var target = Scalar(op.Target.Type!);
+        var target = Scalar(Closed(op.Target.Type!));
         var checkResult = op.IsChecked;
         // IsChecked describes the shift itself. Its implicit narrowing on writeback
         // still observes the enclosing checked/unchecked context.

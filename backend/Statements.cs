@@ -26,7 +26,7 @@ internal sealed partial class FunctionEmitter
                 return Statements(declaration.Declarators);
             case IVariableDeclaratorOperation variable:
                 if (variable.Symbol.IsConst)
-                    Constants.Check(compiler, variable.Initializer!.Value);
+                    Constants.Check(compiler, variable.Initializer!.Value, binding);
                 var initial = variable.Symbol.IsConst || variable.Initializer == null
                     ? null : Value(variable.Initializer.Value);
                 return Finish(Declare(variable.Symbol, variable.Syntax, initial));
@@ -68,7 +68,7 @@ internal sealed partial class FunctionEmitter
         {
             // A branch can precede a declaration in the same lexical scope.
             if (!variables.TryGetValue(local, out var slot) || slot.Local) continue;
-            foreach (int offset in RootOffsets(local.Type))
+            foreach (int offset in RootOffsets(slot.Type))
                 code.Append($" (i32.store offset={offset} {slot.Place} (i32.const 0))");
         }
         return code.ToString();
@@ -119,7 +119,7 @@ internal sealed partial class FunctionEmitter
         if (!compiler.IsView(loop.Collection.Type) || loop.LoopControlVariable is not IVariableDeclaratorOperation variable)
             throw Error(loop.Syntax, "Foreach requires a by-value iteration variable and a Span or ReadOnlySpan.");
 
-        var element = ((INamedTypeSymbol)loop.Collection.Type!).TypeArguments[0];
+        var element = ((INamedTypeSymbol)Closed(loop.Collection.Type!)).TypeArguments[0];
         var view = Temp("i32");
         var index = Temp("i32");
         string snapshot = $"(local.set {view} {Value(loop.Collection)}) (local.set {index} (i32.const 0))";
@@ -130,10 +130,10 @@ internal sealed partial class FunctionEmitter
         string address = $"(i32.add (i32.load {Get(view)}) {offset})";
         // Declare copies a struct directly from the source element into its iteration slot.
         string value = Aggregate(element) ? address : ReadAddress(element, address);
-        if (!SymbolEqualityComparer.Default.Equals(variable.Symbol.Type, element))
+        if (!SymbolEqualityComparer.Default.Equals(Closed(variable.Symbol.Type), element))
         {
             var context = loop.Syntax.Ancestors().OfType<CheckedStatementSyntax>().FirstOrDefault();
-            value = ConvertValue(Scalar(element), Scalar(variable.Symbol.Type), value,
+            value = ConvertValue(Scalar(element), Scalar(Closed(variable.Symbol.Type)), value,
                 context?.IsKind(SyntaxKind.CheckedStatement) == true, variable.Syntax);
         }
         string item = Finish(Declare(variable.Symbol, variable.Syntax, value));
@@ -143,7 +143,7 @@ internal sealed partial class FunctionEmitter
 
     string Switch(ISwitchOperation selection)
     {
-        var type = Scalar(selection.Value.Type!);
+        var type = Scalar(Closed(selection.Value.Type!));
         if (type is SpecialType.None or SpecialType.System_Boolean or SpecialType.System_Single or SpecialType.System_Double)
             throw Error(selection.Value.Syntax, "Switch requires an integer or enum value.");
         string wasm = Wasm(type);
@@ -165,7 +165,7 @@ internal sealed partial class FunctionEmitter
                     fallback = label + i;
                 else if (clause is ISingleValueCaseClauseOperation single)
                 {
-                    Constants.Check(compiler, single.Value);
+                    Constants.Check(compiler, single.Value, binding);
                     string literal = Constant(type, single.Value.ConstantValue.Value);
                     code.AppendLine($"(br_if {label}{i} ({wasm}.eq {Get(key)} {literal}))");
                 }

@@ -18,6 +18,13 @@ internal sealed class VirtualTables
     readonly Dictionary<(string Module, int LocalId), (int Id, string[] Signatures)> interfaces = [];
     readonly List<Slot> slots = [];
 
+    public void Alias(ScriptModule module, int id, ScriptModule source, int sourceId)
+    {
+        var key = (source.Name, sourceId);
+        if (classes.TryGetValue(key, out var table)) classes.Add((module.Name, id), table);
+        if (interfaces.TryGetValue(key, out var contract)) interfaces.Add((module.Name, id), contract);
+    }
+
     public void RegisterInterface(ScriptModule module, int localId, int globalId, JsonElement methods)
     {
         var signatures = new string[methods.GetArrayLength()];

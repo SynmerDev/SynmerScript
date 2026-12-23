@@ -32,6 +32,31 @@ public class LoaderTests : Scripts
         return path;
     }
 
+    [Theory]
+    [InlineData("layout")]
+    [InlineData("definition")]
+    [InlineData("statics")]
+    public void ConflictingGenericInstance(string conflict)
+    {
+        var manifest = JsonNode.Parse(Valid)!;
+        manifest["abi"] = 4;
+        var type = manifest["types"]![0]!;
+        type["generic"] = JsonNode.Parse("""{"key":"Box<int>","definition":"v1","statics":null}""");
+        var first = manifest.ToJsonString();
+        string dependency = ModuleFile("", first);
+        manifest["module"] = "Client";
+        manifest["dependencies"]!.AsArray().Add(new JsonObject
+        {
+            ["module"] = "M",
+            ["sha256"] = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(first))).ToLowerInvariant()
+        });
+        if (conflict == "layout") type["layout"]!["size"] = 8;
+        else type["generic"]![conflict] = "changed";
+        var main = ModuleFile("", manifest.ToJsonString());
+        Assert.Contains("Conflicting generic instance", Assert.Throws<InvalidDataException>(() =>
+            new Runtime(main, [dependency])).Message);
+    }
+
     [Fact]
     public void MinimalModuleAndSectionErrors()
     {
