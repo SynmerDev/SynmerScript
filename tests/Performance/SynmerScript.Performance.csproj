@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../SynmerScript.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="../../runtime/SynmerScript.Host.csproj" />
+    <AssemblyMetadata Include="Compiler" Value="$(MSBuildThisFileDirectory)../../bin/$(Configuration)/$(TargetFramework)/SynmerScript.dll" />
+    <Compile Update="*Cases.cs" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

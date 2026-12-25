@@ -17,6 +17,7 @@ internal sealed class Layouts
     static readonly TypeLayout HalfWord = new(2, 2, [], []);
     static readonly TypeLayout Word = new(4, 4, [], []);
     static readonly TypeLayout DoubleWord = new(8, 8, [], []);
+    static readonly TypeLayout FloatPairLayout = new(8, 4, [], []);
     static readonly TypeLayout Reference = new(4, 4, [0], []);
     // A delegate node holds a target reference, a function table index and the next node.
     static readonly TypeLayout Delegate = new(12, 4, [0, 8], []);
@@ -34,6 +35,7 @@ internal sealed class Layouts
 
     public Layouts(Compiler compiler)
     {
+        Types.Add(compiler.MidpointRounding, Word);
         foreach (var (assembly, reference) in compiler.References)
         {
             var staticsByName = reference.Interface.Statics.Fields.ToDictionary(field => field.Name);
@@ -141,7 +143,7 @@ internal sealed class Layouts
             foreach (var field in fields)
             {
                 var type = StorageType(field);
-                var slot = Primitive(type.SpecialType);
+                var slot = Primitive(type);
                 if (slot is null)
                 {
                     if (type is not INamedTypeSymbol named ||
@@ -175,7 +177,9 @@ internal sealed class Layouts
     public IReadOnlyList<int> ReferencesOf(ITypeSymbol type) => Storage(type).References;
 
     TypeLayout Storage(ITypeSymbol type) =>
-        Primitive(type.SpecialType) ?? (type.IsReferenceType ? Reference : Types[(INamedTypeSymbol)type]);
+        Primitive(type) ?? (type.IsReferenceType ? Reference : Types[(INamedTypeSymbol)Substitution.RuntimeType(type)]);
+
+    static TypeLayout? Primitive(ITypeSymbol type) => FloatPair(type) ? FloatPairLayout : Primitive(type.SpecialType);
 
     static TypeLayout? Primitive(SpecialType type) => type switch
     {

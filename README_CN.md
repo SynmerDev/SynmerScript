@@ -36,7 +36,7 @@ SynmerScript 是为 SynmerEngine 开发的下一代脚本语言。它采用 [C# 
 dotnet build -t:Bootstrap
 ```
 
-如果使用其他平台或希望手动安装工具，请跳过这一步。将 Binaryen 的 `wasm-opt` 和 C 编译器加入 `PATH`。编译器可以选择 Zig，也可以选择 Clang 并同时将 `wasm-ld` 加入 `PATH`。
+如果使用其他平台或希望手动安装工具，请跳过这一步，将 Binaryen 的 `wasm-opt` 加入 `PATH`。C 运行时的编译目标是 `wasm32-wasi`。使用 Zig 时，将 `zig` 加入 `PATH`。使用 Clang 时，安装 WASI SDK 并将其 `bin` 目录加入 `PATH`，以便构建时找到 SDK 提供的 `clang` 和 `wasm-ld`。
 
 ### 构建并运行脚本
 

@@ -11,13 +11,10 @@ partial class FunctionEmitter
     string Invoke(IInvocationOperation op, string? destination)
     {
         var target = binding.Method(op.TargetMethod, op.ConstrainedToType);
-        if (SymbolEqualityComparer.Default.Equals(target.ContainingType, compiler.MathF))
-            return $"({module.MathInstruction(target, op.Syntax)} {Value(op.Arguments[0].Value)})";
-
         var setup = new StringBuilder();
         var receiver = CaptureReceiver(target, op.Instance, setup);
         var args = Arguments(op.Arguments, setup);
-        return Call(target, op.Syntax, receiver, setup, args, op.IsVirtual, destination);
+        return Call(target, op.Syntax, receiver, setup, args, op.IsVirtual, destination, op);
     }
 
     string CaptureReceiver(IMethodSymbol target, IOperation? receiver, StringBuilder setup)
@@ -35,10 +32,13 @@ partial class FunctionEmitter
     }
 
     string Call(IMethodSymbol target, SyntaxNode site, string receiver, StringBuilder setup, string[] args, bool dispatch,
-        string? destination = null)
+        string? destination = null, IInvocationOperation? invocation = null)
     {
         string dest = destination ?? (Aggregate(target.ReturnType) ? Allocate(target.ReturnType).Place : "");
-        setup.Append(module.Call(target, site, $"{receiver} {dest} {string.Join(' ', args)}", dispatch ? receiver : null));
+        if (invocation != null && module.MathCode(target, site) is { } code)
+            setup.Append(module.MathCall(target, code, dest, args, invocation));
+        else
+            setup.Append(module.Call(target, site, $"{receiver} {dest} {string.Join(' ', args)}", dispatch ? receiver : null));
         if (target.ReturnsVoid || destination != null) return $"(block {setup})";
         return Block(Representation(target.ReturnType), $"{setup} {dest}");
     }
@@ -208,24 +208,5 @@ partial class FunctionEmitter
             setup.AppendLine($"(drop {Assign(init, init.Target, init.Value)})");
         }
         initializerReceiver = outer;
-    }
-}
-
-partial class WasmModule
-{
-    public string MathInstruction(IMethodSymbol method, SyntaxNode site)
-    {
-        if (method.IsStatic && method.Parameters is [{ Type.SpecialType: System_Single }] &&
-            method.ReturnType.SpecialType == System_Single)
-        {
-            string? code = method.Name switch
-            {
-                "Sqrt" => "f32.sqrt", "Abs" => "f32.abs", "Floor" => "f32.floor", "Ceiling" => "f32.ceil",
-                "Truncate" => "f32.trunc", "Round" => "f32.nearest",
-                "Sin" => $"call {Runtime("sinf")}", "Cos" => $"call {Runtime("cosf")}", _ => null
-            };
-            if (code != null) return code;
-        }
-        throw Compiler.Error(site, $"Unsupported method '{method}'.");
     }
 }

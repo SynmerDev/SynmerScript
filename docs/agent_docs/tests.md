@@ -1,10 +1,10 @@
 # SynmerScript 正式测试与实现对照
 
-[前端语言子集](language-subset.md) · [后端特性与构建](compiler.md) · [运行时特性与宿主](runtime.md) · [内存模型](memory-model.md)
+[前端语言子集](language-subset.md) · [后端特性与构建](compiler.md) · [运行时特性与宿主](runtime.md) · [内存模型](memory-model.md) · [性能测试](performance.md)
 
 ## 运行和定位
 
-[测试项目](../../tests/SynmerScript.Tests.csproj) 使用 .NET 8、xUnit 和 VSTest。先满足[构建依赖](compiler.md#msbuild-构建)，包括 Binaryen 的 `wasm-opt` 和 Zig 或带 wasm-ld 的 Clang。在仓库根目录运行以下命令。第一行执行完整套件，其余各行分别选择 Release、一个测试类、一组前端诊断和一个测试方法。
+[测试项目](../../tests/SynmerScript.Tests.csproj) 使用 .NET 8、xUnit 和 VSTest。先满足[构建依赖](compiler.md#msbuild-构建)，包括 Binaryen 的 `wasm-opt` 和 Zig 或配置了 WASI SDK 的 Clang。在仓库根目录运行以下命令。第一行执行完整套件，其余各行分别选择 Release、一个测试类、一组前端诊断和一个测试方法。
 
 ```text
 dotnet test tests/SynmerScript.Tests.csproj
@@ -23,6 +23,29 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Executi
 | 加载失败 | 在 `Runtime` 构造期间检查异常类型和对应的失败原因 |
 | 宿主参数错误 | 检查 `ArgumentException`，随后在同一实例上成功调用有效入口 |
 | 执行期 trap | 检查 `TrapException`。宿主生命周期用例再检查关闭后的 `ObjectDisposedException`。直接测试 C 导出时独立创建 Store |
+
+## MathF 数学库
+
+[MathFTests.cs](../../tests/MathFTests.cs) 覆盖 [MathF 的 3 个常量和 44 个方法签名](stdlib.md#mathf)。`MathModules` 为每个签名编译直接调用和方法组委托调用两种入口。带 `Via` 前缀的入口通过 `Func` 调用，覆盖 FE-408、BE-315 和 RT-314。数值和 trap 用例在 Binaryen `-O2` 与 `-O0` 下分别执行。`RoundLowering` 的两组参数选择常量或动态实参，检查优化前的 WAT。
+
+```text
+dotnet test tests/SynmerScript.Tests.csproj -c Release --filter "FullyQualifiedName~MathFTests"
+```
+
+| 契约 | 用例及验证点 |
+|---|---|
+| FE-206、FE-402、FE-701、BE-302 | `ConstantsAndArgumentOrder` 分别通过表达式、常量字段和静态字段初值读取 `E`、`PI`、`Tau`。用带副作用的 `Atan2` 命名实参检查求值次数、源码顺序和形参位置 |
+| FE-701、BE-410 | `InstructionsAndBitPatterns` 逐位核对 `Abs`、`Ceiling`、`Floor`、`Truncate`、单参数 `Round`、`Sqrt`、`BitIncrement`、`BitDecrement` 及两种倒数估计。检查 `Sign` 和 `ILogB` 的整数结果 |
+| FE-701、BE-410、BE-411 | `BinaryAndScaling` 两两组合输入，检查 `Min`、`Max`、`MinMagnitude`、`MaxMagnitude`、`CopySign` 和 `IEEERemainder`，覆盖同幅异号与有符号零。对 `ScaleB` 检查正负指数、溢出和下溢 |
+| FE-701、BE-411、RT-305 | `FusedMultiplyAdd` 检查一次舍入、乘积相消、中间乘积超出单精度范围、次正规数、有符号零和非有限参数 |
+| FE-701、BE-411、RT-305 | `ElementaryFunctions` 对照 `Exp`、两种 `Log`、`Log2`、`Log10`、`Cbrt`、`Pow`、`Sin`、`Cos`、`Tan`、`Asin`、`Acos`、`Atan`、`Atan2` 及六种双曲和反双曲函数。二元函数包括特殊底数、定义域边界和不同象限 |
+| FE-210、FE-701、BE-411 | `SinCosComponents` 通过具名字段和委托返回值解构分别导出正弦、余弦，核对分量顺序、零的符号、大角度和非有限输入 |
+| FE-701、BE-410、BE-411、RT-305 | `RoundingOverloads` 核对全部四个 `Round` 重载，遍历 0 至 6 位、五种舍入模式及其组合。覆盖常量、动态参数与方法组，中点及相邻值和 `1e8f` 缩放边界。`RoundLowering` 检查常量向负无穷舍入生成 `f32.floor`，仅动态样例导入 `math.round_digits_mode` |
+| FE-701、BE-410、BE-411、RT-603 | `InvalidArgumentsTrap` 检查 `Sign(NaN)`、越界位数和非法模式触发 `TrapCode.Unreachable`，并确认发生 trap 后运行时已关闭 |
+
+**逐输入判定。** 公共输入包括正负零、最小次正规数、最大正次正规数、最小正规数、1 的相邻值、有限极值、无穷和 NaN。NaN 只比较类别，零和无穷要求符号一致。其余浮点结果默认逐位匹配。只有同号、非零且有限的结果才允许按浮点编码距离比较。`ElementaryFunctions` 允许 4 ULP，`SinCosComponents` 和命名实参的 `Atan2` 允许 2 ULP。这些容差用于本组样例。
+
+**参考值。** 通常取宿主 .NET 的同签名 `MathF` 结果。两种倒数估计按脚本契约使用 `1f / x` 和 `1f / MathF.Sqrt(x)`。`Pow` 使用 `(float)Math.Pow(x, y)`，避免部分平台的 `MathF.Pow` 将接近最小次正规数的结果舍入为零。`SinCos` 分别取双精度 `Math.Sin` 和 `Math.Cos` 再转为单精度，减小大角度参数归约对参考值的影响。
 
 ## 泛型与跨模块实例
 
@@ -89,7 +112,7 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Delegat
 | FE-101、FE-102、FE-103、FE-107 | `MultipleFilesShareNamesAndConstants` 跨文件绑定两种命名空间、全局导入、静态导入、别名与嵌套枚举，条件编译选中结果 11。未导出的公开方法不能调用。拒绝覆盖两种诊断指令 |
 | FE-104、FE-105、FE-106、FE-108、FE-109 | 拒绝顶级语句、partial、file、Flags、泛型虚方法、泛型接口实例方法、变体与不满足约束的类型。`ModuleTests.InvalidCompilerOptions` 拒绝传入项目文件。`StaticBytesAndArrayStride` 接受内联数组特性 |
 | FE-201、FE-202、FE-205、FE-206 | `IntegerResults`、`FloatingPointAndMath`、`MultipleFilesShareNamesAndConstants`、`CallsAndCopies` 验证标量、枚举、类型推断、两种 default 及命名常量。拒绝未赋值局部量和含禁用运算的常量 |
-| FE-203、FE-204、FE-208、FE-209、FE-210、FE-211、FE-212 | 接受 `??`、后缀 `!` 和 `sizeof(int)`。拒绝 `sizeof(decimal)`、char、decimal、两种本机整数、字符串、nameof、可空值类型、元组、object 和装箱比较。字段和索引器的条件访问产生 `int?` 时，即使随后使用 `?? 0` 也拒绝编译 |
+| FE-203、FE-204、FE-208、FE-209、FE-210、FE-211、FE-212 | 接受 `??`、后缀 `!` 和 `sizeof(int)`。拒绝 `sizeof(decimal)`、char、decimal、两种本机整数、字符串、nameof、可空值类型、`(int, int)`、object 和装箱比较。字段和索引器的条件访问产生 `int?` 时，即使随后使用 `?? 0` 也拒绝编译 |
 | FE-207、FE-213、FE-214 | `CallsAndCopies` 检查引用身份，`MultipleFilesShareNamesAndConstants` 检查别名。拒绝同布局异名结构体的隐式赋值，逐项验证 CS8600、CS8601、CS8602、CS8603、CS8604、CS8618、CS8625 |
 | FE-301、FE-302、FE-305、FE-307、FE-308、FE-310、FE-311、FE-313、FE-314、FE-315 | `CallsAndCopies` 验证密封类、只读结构体、构造顺序、必填字段、显式访问器和标量 new()。`InvalidObjectsTrap` 的 uninitialized 行展示宿主直接构造后读取未初始化引用的后果。接受结构体字段初值、自定义无参结构体构造器、目标类型推断的类构造和显式 init。拒绝结构体带字段初值却缺少实例构造器、在普通方法中写入 `init` 属性、只读赋值、漏填 required、嵌套成员初始化 |
 | FE-306、FE-308、FE-311、FE-315、BE-304、BE-305 | `AutoProperties` 在两种优化设置下验证字段和属性初值的顺序、构造器链、私有 setter、必填 `init`、只读结构体和 `with` 复制。`ChecksSource` 拒绝越权写入只读或 `init` 属性、漏填必填属性、非法静态初值及缺少构造器的带初值结构体 |
@@ -104,7 +127,7 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Delegat
 | FE-215、FE-511、FE-512、FE-513、FE-515 | `ReferenceConversions` 检查向上转型、跨层 `is` 类型测试和局部变量绑定、`as`、强制向下转型、空值和不兼容引用 trap。接受 `is null`，拒绝带成员条件的属性模式、含 decimal 的常量模式、goto、throw 和 using 资源语句 |
 | FE-601、FE-602、FE-603、FE-604、FE-605 | `ViewsAndBounds` 验证两种视图、长度、别名和动态边界。拒绝非法内联数组声明、含引用元素、只读写入、常量越界、视图构造、Slice、倒数索引和 stackalloc |
 | FE-606、FE-607 | 拒绝数组返回和集合表达式所在的脚本，以及缺少引用的 List 类型 |
-| FE-701、FE-702、FE-703 | `FloatingPointAndMath`、`IntegerResults` 检查 MathF、NaN 和整数极值。拒绝 Round 多参数重载、MathF.PI 及 Math.Abs |
+| FE-701、FE-702、FE-703 | `FloatingPointAndMath`、`IntegerResults` 检查 MathF、NaN 和整数极值。`ChecksSource` 接受 `MathF.Round(x, 2)` 和 `MathF.PI`，拒绝 `Math.Abs` |
 | FE-704、FE-705、FE-706 | 拒绝 unsafe 指针、extern 和 lock。`InvalidCompilerOptions` 拒绝普通 DLL 引用 |
 | FE-1001、FE-1002、FE-1003、FE-1004 | `IntegerResults` 检查字面量、byte 提升和有符号除法。`CallsAndCopies` 检查浅复制。`ViewsAndBounds` 区分视图别名与元素副本。拒绝视图返回和只读嵌套字段写入。`Traps`、`InvalidObjectsTrap` 覆盖动态错误 |
 
@@ -189,7 +212,7 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Delegat
 | BE-403、BE-404 | `IntegerResults`、`Traps` 覆盖 long 加减和取负、ulong 进借位、零乘数、正常乘积、溢出与除回时的特殊值 |
 | BE-405、BE-406、BE-407 | `IntegerResults`、`Traps` 检查整数商和余数、除零、两种位宽的极小值与 −1、移位计数 65、符号扩展及同宽有无符号转换 |
 | BE-408、BE-409 | `FloatingPointAndMath` 和 `Traps` 检查浮点升降精度、负零、无穷大、NaN、向零截断和窄目标范围。`ChecksSource` 拒绝动态非受检转换 |
-| BE-410、BE-411 | `FloatingPointAndMath` 检查六条 f32 指令、中点取偶及 Sin、Cos 的导入和执行。`ChecksSource` 拒绝额外重载 |
+| BE-410、BE-411 | `FloatingPointAndMath` 检查六条 f32 指令、中点取偶、WAT 中的 `math.sinf` 和 `math.cosf` 导入以及三角函数执行结果 |
 | BE-501、BE-502、BE-503 | `LibraryAndDependencies` 检查构造器、访问器和重载的成员 ID。`SharedDependencyAndSeparateStatics` 检查各来源的全局量导入次数和读写结果。`InconsistentReference` 检查缺失链接 |
 | BE-504、BE-509、BE-510 | `InvalidExports` 拒绝歧义、不可见方法、非法别名、字段、访问器、结构体实例与构造器、聚合结果、视图和 ref 参数 |
 | BE-505、BE-506 | `EntryMetadataAndRootResults` 检查构造器和实例方法的元数据与句柄顺序。`IntegerResults`、`Traps` 区分布尔、窄整数和枚举的合法范围，允许未命名枚举值 |
@@ -212,7 +235,7 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Delegat
 | RT-202、RT-203 | `GraphAndDigestChecks` 检查模块名大小写、重名、额外模块、重复或缺失依赖。仅在 JSON 末尾增加换行也会触发摘要不符。`SharedDependencyAndSeparateStatics` 检查依赖顺序和共享依赖 |
 | RT-206、RT-208 | `InvalidManifest` 检查本地类型 ID 超界或重复、静态数据不足、根越界和非零根初值。`StaticBytesAndArrayStride` 核对成功装载的字节 |
 | RT-301、RT-302、RT-303 | `SharedDependencyAndSeparateStatics` 检查共享内存、模块静态区独立和相同本地类型 ID 的全局映射。`UnresolvedImports`、`IncompatibleImports` 检查未声明来源和内存最小页数 |
-| RT-304、RT-305、RT-306、RT-307 | `UnresolvedImports` 拒绝加载与 GC 管理函数、WASI 和其他数学导入。`IncompatibleImports` 检查签名。`FloatingPointAndMath` 检查合法回调。`InvalidManifest` 检查缺失的链接、入口和错误的句柄列表 |
+| RT-304、RT-305、RT-306、RT-307 | `UnresolvedImports` 拒绝加载与 GC 管理函数、WASI 和未登记的数学导入。`IncompatibleImports` 检查签名，包括显式导入的 `math.sinf`。`InvalidManifest` 检查缺失的链接、入口和错误的句柄列表 |
 | RT-206、RT-308、RT-309、RT-310、RT-506 | `CrossModuleOverridesAndRoots` 在三个模块间传递派生实例，检查继承布局、私有字段及引用偏移、GC 后访问、宿主抽象方法入口、基类反向调用和密封重写。`InvalidVirtualTable` 拒绝无效基类、错误槽号、长度不匹配、未实现方法、缺少导出、签名或重写不兼容 |
 | RT-106、RT-212、RT-213、RT-308、RT-309、RT-311、RT-506 | `CrossModuleDispatchAndRoots` 验证可空接口参数、错误类型拒绝、静态接口根在 GC 后仍可调用。`InvalidInterfaceMap` 拒绝接口槽号错误、无效类型、未声明依赖、映射重复、目标数量错误、空目标、缺少基类绑定、虚槽越界和签名不符 |
 

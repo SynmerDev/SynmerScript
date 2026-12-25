@@ -20,26 +20,39 @@ internal sealed class Substitution
                 arguments.Add(method.OriginalDefinition.TypeParameters[i], method.TypeArguments[i]);
     }
 
-    public ITypeSymbol Type(ITypeSymbol type)
+    public ITypeSymbol Type(ITypeSymbol type) => Substitute(type, this);
+    public static ITypeSymbol RuntimeType(ITypeSymbol type) => Substitute(type, null);
+
+    // Tuple labels describe source access, but (float Sin, float Cos) and
+    // (float, float) must share one specialization, including inside Func<...>.
+    static ITypeSymbol Substitute(ITypeSymbol type, Substitution? binding)
     {
-        if (arguments.Count == 0) return type;
-        if (type is ITypeParameterSymbol parameter && arguments.TryGetValue(parameter, out var argument))
+        if (type is ITypeParameterSymbol parameter && binding != null && binding.arguments.TryGetValue(parameter, out var argument))
             return argument;
         if (type is not INamedTypeSymbol { Arity: > 0 } named) return type;
-        return named.OriginalDefinition.Construct(named.TypeArguments.Select(Type).ToArray());
+        named = named.TupleUnderlyingType ?? named;
+        ITypeSymbol[]? args = null;
+        for (int i = 0; i < named.Arity; ++i)
+        {
+            var original = named.TypeArguments[i];
+            var arg = Substitute(original, binding);
+            if (!ReferenceEquals(arg, original)) (args ??= named.TypeArguments.ToArray())[i] = arg;
+        }
+        return args == null ? named : named.OriginalDefinition.Construct(args);
     }
 
     public T Member<T>(T member) where T : class, ISymbol
     {
-        if (arguments.Count == 0 || member.ContainingType is not { IsGenericType: true } open) return member;
+        if (member.ContainingType is not { IsGenericType: true } open) return member;
         var type = (INamedTypeSymbol)Type(open);
+        if (ReferenceEquals(type, open)) return member;
         return type.GetMembers(member.Name).OfType<T>().Single(m =>
             SymbolEqualityComparer.Default.Equals(m.OriginalDefinition, member.OriginalDefinition));
     }
 
     public IMethodSymbol Method(IMethodSymbol method, ITypeSymbol? constrainedTo = null)
     {
-        if (arguments.Count == 0) return method;
+        if (arguments.Count == 0 && !method.IsGenericMethod) return Member(method);
         var definition = Member(method.ConstructedFrom);
         // Close the interface before looking up its implementation. The constraint
         // identifies the dispatch type even when it isn't a parameter of the member.
@@ -235,7 +248,7 @@ partial class Compiler
 
         void Argument(ITypeSymbol argument)
         {
-            if (Scalar(argument) != SpecialType.None) return;
+            if (Scalar(argument) != SpecialType.None || FloatPair(argument)) return;
             if (argument is not INamedTypeSymbol named || named.IsStatic || !IsScriptSymbol(named) && !FrameworkDelegate(named))
                 throw new CompileException($"Unsupported generic argument '{argument}'.");
             Use(argument);
@@ -258,8 +271,9 @@ partial class Compiler
 
         void Use(ITypeSymbol? symbol)
         {
-            if (symbol is not INamedTypeSymbol type || !type.IsGenericType && type.TypeKind != TypeKind.Delegate ||
-                !seen.Add(type)) return;
+            if (symbol is not INamedTypeSymbol named || !named.IsGenericType && named.TypeKind != TypeKind.Delegate) return;
+            var type = (INamedTypeSymbol)Substitution.RuntimeType(named);
+            if (!seen.Add(type)) return;
             if (FrameworkDelegate(type))
             {
                 foreach (var argument in type.TypeArguments) Argument(argument);

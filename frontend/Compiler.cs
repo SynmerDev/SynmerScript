@@ -16,6 +16,7 @@ internal sealed partial class Compiler
     public Layouts Layouts { get; }
     public Dictionary<IAssemblySymbol, ScriptReference> References { get; } = new(SymbolEqualityComparer.Default);
     public INamedTypeSymbol? MathF { get; }
+    public INamedTypeSymbol MidpointRounding { get; }
 
     readonly Dictionary<SyntaxTree, SemanticModel> models = [];
     readonly INamedTypeSymbol? span;
@@ -73,6 +74,7 @@ internal sealed partial class Compiler
         }
         var system = (IAssemblySymbol)Compilation.GetAssemblyOrModuleSymbol(core)!;
         MathF = system.GetTypeByMetadataName("System.MathF");
+        MidpointRounding = system.GetTypeByMetadataName("System.MidpointRounding")!;
         span = system.GetTypeByMetadataName("System.Span`1");
         readOnlySpan = system.GetTypeByMetadataName("System.ReadOnlySpan`1");
 
@@ -259,11 +261,19 @@ internal sealed partial class Compiler
         CheckDelegateVariance(from, to, site);
     }
 
+    public static bool FloatPair(ITypeSymbol type) => type is INamedTypeSymbol
+    {
+        IsTupleType: true,
+        TupleElements: [{ Type.SpecialType: SpecialType.System_Single }, { Type.SpecialType: SpecialType.System_Single }]
+    };
+
     public void RequireType(ITypeSymbol type, SyntaxNode? site, bool allowView = false)
     {
+        if (FloatPair(type)) return;
         if (Scalar(type) != SpecialType.None && (type.TypeKind != TypeKind.Enum ||
             Layouts.Types.ContainsKey((INamedTypeSymbol)type))) return;
-        if (type is INamedTypeSymbol { IsStatic: false } named && Layouts.Types.ContainsKey(named)) return;
+        if (type is INamedTypeSymbol { IsStatic: false } named &&
+            Layouts.Types.ContainsKey((INamedTypeSymbol)Substitution.RuntimeType(named))) return;
         if (allowView && IsView(type))
         {
             var element = ((INamedTypeSymbol)type).TypeArguments[0];

@@ -36,7 +36,7 @@ On **Windows x64**, install Binaryen 123 and Zig 0.13.0 in `.tools/` with the bo
 dotnet build -t:Bootstrap
 ```
 
-For manual setup on any platform, skip the bootstrap target. Add Binaryen's `wasm-opt` to your `PATH` along with either Zig or Clang with `wasm-ld`.
+For manual setup on any platform, skip the bootstrap target and add Binaryen's `wasm-opt` to your `PATH`. The C runtime targets `wasm32-wasi`. If you use Zig, add `zig` to your `PATH`. If you use Clang, install the WASI SDK and add its `bin` directory to your `PATH` so the build can find the SDK's `clang` and `wasm-ld`.
 
 ### Build and run a script
 

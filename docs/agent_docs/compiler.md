@@ -17,10 +17,10 @@
 | 命令 | 作用与产物 |
 |---|---|
 | `dotnet build -t:Bootstrap` | Windows x64 可选。按需下载 Binaryen 123 和 [Zig 0.13.0](https://ziglang.org/download/index.json)，核对压缩包 SHA-256 后解压到 `.tools/`。已存在的可执行文件会复用。其他平台自行提供工具 |
-| `dotnet build` | 默认 Debug，构建编译器、C 运行时、本地宿主。编译器输出在 `bin/Debug/net8.0/`，含 `refs/System.Runtime.dll` 和 `refs/System.Memory.dll`。宿主输出在 `runtime/bin/Debug/net8.0/`，含 `synmer.wasm` |
+| `dotnet build` | 默认 Debug，构建编译器、C 运行时和本地宿主。编译器输出在 `bin/Debug/net8.0/`，含 `refs/System.Runtime.dll` 和 `refs/System.Memory.dll`。宿主输出在 `runtime/bin/Debug/net8.0/`，含由 [synmer.c](../../runtime/synmer.c) 和 [mathf.c](../../stdlib/mathf.c) 共同编译的 `synmer.wasm` |
 | `dotnet build -c Release` | 构建 Release。两处输出目录中的 Debug 换成 Release。C 编译选项和脚本优化级别独立于 .NET 配置 |
 | `dotnet build -t:BuildRuntime` | 单独生成 `runtime/synmer.wasm`。按 C 源码、宿主项目文件、编译器选择记录和可定位的编译器文件判断是否需要重编。追加 `-p:RuntimeOutputPath=文件路径` 可另存一份 |
-| `dotnet build -p:WasmCompiler=路径` | 显式指定 Zig 或 Clang 可执行文件的绝对路径。默认按项目内 Windows Zig、PATH 的 Zig、PATH 的 Clang 与 wasm-ld 顺序选择。Zig 使用 `cc -target wasm32-freestanding`，Clang 使用 `--target=wasm32-unknown-unknown` |
+| `dotnet build -p:WasmCompiler=路径` | 显式指定 Zig 或 Clang 可执行文件的绝对路径。默认按项目内 Windows Zig、PATH 的 Zig、PATH 的 Clang 与 wasm-ld 顺序选择。运行时使用 `wasm32-wasi` 目标和 reactor 模式。Zig 自带所需的 C 库，Clang 需配置 WASI SDK 的头文件、运行库和链接器 |
 | `dotnet clean` | 清理当前配置的托管产物、引用副本和共享的 `runtime/synmer.wasm` 及编译器选择记录。保留下载的工具和用户生成的脚本模块 |
 
 构建定义见 [SynmerScript.csproj](../../SynmerScript.csproj)、[Tools.targets](../../build/Tools.targets) 和 [SynmerScript.Host.csproj](../../runtime/SynmerScript.Host.csproj)。`wasm-opt` 在编译脚本时启动。命令示例假设源码中已有唯一的公开方法 `Game.Score.Sum`。
@@ -37,13 +37,13 @@ dotnet bin/Debug/net8.0/SynmerScript.dll -o Game.wasm --export Game.Score.Sum=Su
 |---|---|:---:|---|
 | BE-101 | 输入输出命名 | ✅ | 一个或多个 `.cs` 生成一个模块。默认取首个文件改后缀，`-o` 要求 `.wasm`，文件名去后缀为程序集名与模块名。空输入、未知参数、缺参数值均失败 |
 | BE-102 | 编译产物 | ✅ | 成功时写同名 `.wasm`、`.ref.dll` 和 `.json`，`--wat` 额外保存 UTF-8 WAT。编译器成功返回 0，处理到的编译错误返回 1 并写标准错误 |
-| BE-103 | Binaryen 调用 | ✅ | `--wasm-opt` 指定工具，默认先找项目内 Windows 版本，再查 PATH。输入为 WAT，开启 bulk memory 与符号扩展。默认 `-O2`，`--no-opt` 用 `-O0`。工具缺失或返回失败导致编译失败 |
-| BE-104 | 目标与内存 | 🟡 | 单一 wasm32 模块，WAT 导入至少 2 页的 `env.memory`。静态数据由宿主装载。没有 wasm64、多内存或共享线程目标 |
+| BE-103 | Binaryen 调用 | ✅ | `--wasm-opt` 指定工具，默认先找项目内 Windows 版本，再查 PATH。默认 `-O2`，`--no-opt` 用 `-O0`。工具缺失或返回失败导致编译失败 |
+| BE-104 | 目标与内存 | 🟡 | 生成一个 wasm32 模块，开启 bulk memory 与符号扩展。脚本和运行时导入同一块至少 2 页的 `env.memory`。脚本静态数据由宿主装载 |
 | BE-105 | 自定义节 | ✅ | Binaryen 编码后追加名为 `synmer` 的自定义节，节名之后的负载与外部 JSON 逐字节相同。长度为无符号 LEB128 |
 | BE-106 | 清单身份 | ✅ | 按所需能力和依赖的最高版本选择 ABI。基础模块为 2，接口为 3，泛型和源码发布为 4，委托类型和回调为 5。`module` 为本模块名，`referenceSha256` 对应引用程序集。`dependencies` 逐个记录显式引用的模块名和其完整清单 SHA-256 |
 | BE-107 | 类型清单 | ✅ | `types` 的局部 ID 从 1 连续分配，基类和所实现的接口先于实现类。保留名称、元数据名、种类、枚举底层类型和布局。`layout.fields` 只列本层声明，`size/alignment/references` 覆盖完整实例。`statics` 单列模块静态区 |
 | BE-108 | 初值与根表拼接 | ✅ | `data` 为 Base64。前 `statics.size` 字节是静态初值。非空帧根表从 4 字节对齐位置开始，每项为小端 32 位相对偏移。空表使用地址 0 |
-| BE-109 | 运行时导入 | 🟡 | 按需生成 `synmer.ss_alloc/ss_push/ss_pop/ss_root_get/ss_root_set/ss_is/ss_vtable/ss_interface` 、`math.sinf/cosf` 和 `env.functions`。委托额外按需导入 [RT-314 至 RT-316](runtime.md#模块链接) 所列符号。清单中的脚本链接符号与宿主入口分开记录 |
+| BE-109 | 运行时导入 | 🟡 | 按需生成 `synmer.ss_alloc/ss_push/ss_pop/ss_root_get/ss_root_set/ss_is/ss_vtable/ss_interface` 和 `env.functions`。委托额外按需导入 [RT-314 至 RT-316](runtime.md#模块链接) 所列符号。清单中的脚本链接符号与宿主入口分开记录 |
 | BE-110 | 其他输出目标 | ⬜ | 无可执行的托管 IL 实现、原生代码、源码调试映射或自动生成的 C++ 类型绑定。引用程序集仅供编译期绑定 |
 
 ## 泛型编译与发布
@@ -181,8 +181,8 @@ ABI 5 的 `callbacks` 逐项给出方法键 `method`（匿名函数为 `null`）
 | BE-407 | 整数转换 | ✅ | 扩宽按源符号扩展，缩窄按目标宽度截取。`checked` 在丢失信息前判断上下界，包括同宽有符号与无符号互转 |
 | BE-408 | 浮点表示与转换 | ✅ | `f32/f64` 分别运算，区分提升和降精度。整数转浮点按源符号选择指令。覆盖 ±0、无穷大、NaN 以及除零传播 |
 | BE-409 | 浮点转整数 | 🟡 | 非常量要求 `checked`。有限值向零截断，非有限或截断后越界 trap。窄整数另查实际位宽。Roslyn 可折叠的合法常量可直接编码 |
-| BE-410 | 数学指令 | 🟡 | 单参数 `MathF.Sqrt/Abs/Floor/Ceiling/Truncate/Round` 映射到 `f32.sqrt/abs/floor/ceil/trunc/nearest`，中点取偶。其他重载拒绝 |
-| BE-411 | 三角函数 | 🟡 | `MathF.Sin/Cos` 通过 `math.sinf/cosf` 导入，签名为 `f32 → f32`。按基础程序集中的类型符号识别 |
+| BE-410 | 数学指令 | ✅ | [MathF.cs](../../backend/MathF.cs) 按框架类型及重载识别调用。17 个签名始终生成 Wasm 指令，另 3 个 `Round` 重载在位数和模式编译期已知时也生成指令。方法组按重载生成适配函数，见 [MathF 映射](stdlib.md#mathf) |
+| BE-411 | 数学库链接 | ✅ | 脚本按需从 `math` 导入函数。宿主将同一运行时的所有脚本绑定到同一个 `synmer.wasm` 实例。21 个函数直接使用 C 数学库导出，另 4 个由 [mathf.c](../../stdlib/mathf.c) 适配。调用在 Wasm 内完成，见 [RT-305](runtime.md#模块链接) |
 | BE-412 | 自定义数值语义 | 🟡 | 用户运算符和转换按静态方法 ABI 直接调用，支持受检重载及封闭泛型类型。参数和返回值遵循 BE-301 至 BE-303。十进制和任意精度数值不可用 |
 
 普通一元、二元和转换表达式使用 Roslyn 绑定的 `OperatorMethod`。泛型特化保留原定义选择的重载，即使源类型和目标类型在特化后相同，也要执行已绑定的用户转换。标准转换按封闭类型判断，例如 `where T : U` 中的 `T` 和 `U` 实例化为同一个结构体时，直接传递该值。静态字段可使用常量或默认值。默认值经过同类型转换或空引用转换后仍可直接清零。需要调用用户转换、装箱或拆箱的初值会被拒绝。

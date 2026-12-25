@@ -6,7 +6,7 @@
   </PropertyGroup>
   <Target Name="Bootstrap">
     <Error Condition="'$(NETCoreSdkRuntimeIdentifier)' != 'win-x64'"
-           Text="Bootstrap supports Windows x64. Install wasm-opt and Zig or Clang with wasm-ld on PATH." />
+           Text="Bootstrap supports Windows x64. Install wasm-opt and either Zig or a WASI SDK with Clang and wasm-ld on PATH." />
     <CallTarget Targets="InstallBinaryen;InstallZig" />
   </Target>
   <Target Name="InstallBinaryen" Condition="!Exists('$(ToolsDir)/$(Binaryen)/bin/wasm-opt.exe')">

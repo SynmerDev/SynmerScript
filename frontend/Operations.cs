@@ -96,7 +96,7 @@ partial class Compiler
             IEventSymbol { IsAbstract: false, AddMethod.IsImplicitlyDeclared: true });
 
     public static ITypeSymbol StorageType(ISymbol field) =>
-        field is IFieldSymbol f ? f.Type : ((IEventSymbol)field).Type;
+        Substitution.RuntimeType(field is IFieldSymbol f ? f.Type : ((IEventSymbol)field).Type);
 
     public ISymbolInitializerOperation? FieldInitializer(ISymbol field)
     {

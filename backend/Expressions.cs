@@ -36,6 +36,8 @@ partial class FunctionEmitter
             _ when IsLocation(op) => destination is { } slot ? Store(slot, Location(op).Place) : Read(Location(op)),
             IPropertyReferenceOperation p => PropertyGet(p, place),
             IDefaultValueOperation => Default(type, place),
+            ITupleOperation pair => FloatPair(pair, place),
+            IDeconstructionAssignmentOperation split => DeconstructPair(split, place),
             ITypeParameterObjectCreationOperation parameter => Create(parameter, parameter.Initializer, place),
             IObjectCreationOperation creation => Create(creation, creation.Initializer, place),
             IWithOperation copy => With(copy, place),
@@ -73,6 +75,37 @@ partial class FunctionEmitter
     }
 
     string Zero(ITypeSymbol type, string place) => $"(memory.fill {place} (i32.const 0) {I32(Size(type))})";
+
+    string FloatPair(ITupleOperation pair, string? destination)
+    {
+        string address = destination ?? Allocate(Closed(pair.Type!)).Place;
+        string first = Value(pair.Elements[0]);
+        string second = Value(pair.Elements[1]);
+        string store = $"(f32.store {address} {first}) (f32.store offset=4 {address} {second})";
+        return destination == null ? Block("i32", $"{store} {address}") : $"(block {store})";
+    }
+
+    string DeconstructPair(IDeconstructionAssignmentOperation split, string? destination)
+    {
+        static IOperation Unwrap(IOperation op) => op is IDeclarationExpressionOperation declaration
+            ? declaration.Expression : op;
+
+        if (Unwrap(split.Target) is not ITupleOperation tuple || !Compiler.FloatPair(Closed(split.Value.Type!)))
+            throw Error(split.Syntax, "Expected a pair of floats.");
+        // The RHS snapshot must survive assignments to either of its original elements.
+        string pair = Temp("i32");
+        string code = $"(local.set {pair} {Value(split.Value)})";
+        for (int i = 0; i < 2; ++i)
+        {
+            var target = Unwrap(tuple.Elements[i]);
+            if (target is IDiscardOperation) continue;
+            if (target is not (ILocalReferenceOperation or IParameterReferenceOperation))
+                throw Error(target.Syntax, "Float pair deconstruction requires locals, parameters or discards.");
+            code += Store(Location(target), $"(f32.load offset={4 * i} {Get(pair)})");
+        }
+        return destination == null ? Block("i32", $"{code} {Get(pair)}")
+            : $"(block {code} (memory.copy {destination} {Get(pair)} (i32.const 8)))";
+    }
 
     string Default(ITypeSymbol type, string? destination = null)
     {

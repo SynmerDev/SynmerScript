@@ -27,10 +27,10 @@
     <PropertyGroup>
       <WasmCompiler Condition="'$(FindZigExitCode)' == '0'">zig</WasmCompiler>
       <WasmCompiler Condition="'$(FindClangExitCode)' == '0'">clang</WasmCompiler>
-      <WasmTarget>--target=wasm32-unknown-unknown</WasmTarget>
-      <WasmTarget Condition="$([System.IO.Path]::GetFileNameWithoutExtension('$(WasmCompiler)')) == 'zig'">cc -target wasm32-freestanding</WasmTarget>
+      <WasmTarget>--target=wasm32-wasi</WasmTarget>
+      <WasmTarget Condition="$([System.IO.Path]::GetFileNameWithoutExtension('$(WasmCompiler)')) == 'zig'">cc -target wasm32-wasi</WasmTarget>
     </PropertyGroup>
-    <Error Condition="'$(WasmCompiler)' == ''" Text="Install Zig or Clang with wasm-ld, set -p:WasmCompiler=path, or run dotnet build -t:Bootstrap at the repository root on Windows x64." />
+    <Error Condition="'$(WasmCompiler)' == ''" Text="Install Zig or a WASI SDK with Clang and wasm-ld, set -p:WasmCompiler=path, or run dotnet build -t:Bootstrap at the repository root on Windows x64." />
     <ItemGroup>
       <CompilerFile Include="$(WasmCompiler)" Condition="Exists('$(WasmCompiler)')" />
     </ItemGroup>
@@ -38,8 +38,12 @@
   </Target>
   <Target Name="BuildRuntime" BeforeTargets="PrepareForBuild" DependsOnTargets="ResolveWasmCompiler"
           Condition="'$(DesignTimeBuild)' != 'true'"
-          Inputs="synmer.c;$(MSBuildProjectFullPath);$(BaseIntermediateOutputPath)wasm-compiler;@(CompilerFile)" Outputs="synmer.wasm">
-    <Exec Command="&quot;$(WasmCompiler)&quot; $(WasmTarget) -O2 -std=c11 -Wall -Wextra -Werror -nostdlib -ffreestanding -mbulk-memory -Wl,--no-entry,--import-memory,-z,stack-size=65536,--strip-all synmer.c -o synmer.wasm" />
+          Inputs="synmer.c;../stdlib/mathf.c;$(MSBuildProjectFullPath);../build/Tools.targets;$(BaseIntermediateOutputPath)wasm-compiler;@(CompilerFile)" Outputs="synmer.wasm">
+    <ItemGroup>
+      <LibmExport Include="sinf;cosf;tanf;asinf;acosf;atanf;atan2f;sinhf;coshf;tanhf;asinhf;acoshf;atanhf;cbrtf;expf;logf;log2f;log10f;powf;scalbnf;fmaf" />
+    </ItemGroup>
+    <!-- Zig 0.13 LTO pulls the WASI random_get constructor into the reactor. -->
+    <Exec Command="&quot;$(WasmCompiler)&quot; $(WasmTarget) -mexec-model=reactor -O3 -fno-lto -ffp-contract=off -std=c11 -Wall -Wextra -Werror -mbulk-memory -Wl,--import-memory,-z,stack-size=65536,--strip-all @(LibmExport->'-Wl,--export=%(Identity)', ' ') synmer.c ../stdlib/mathf.c -lm -o synmer.wasm" />
   </Target>
   <Target Name="CleanRuntime" AfterTargets="Clean">
     <Delete Files="synmer.wasm;$(BaseIntermediateOutputPath)wasm-compiler" />

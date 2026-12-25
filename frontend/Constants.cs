@@ -25,7 +25,8 @@ internal static class Constants
 
             type = Closed(type);
             if (constant == null) compiler.RequireType(type, site);
-            else if (Compiler.Scalar(type) == SpecialType.None && !compiler.Layouts.Types.ContainsKey((INamedTypeSymbol)type))
+            else if (Compiler.Scalar(type) == SpecialType.None && !compiler.Layouts.Types.ContainsKey((INamedTypeSymbol)type)
+                && !SymbolEqualityComparer.Default.Equals(type, compiler.MathF))
                 throw Compiler.Error(site, $"Unsupported constant '{constant}'.");
         }
 

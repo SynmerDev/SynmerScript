@@ -18,7 +18,7 @@ public sealed class Runtime : IDisposable
     readonly Store store;
     readonly Memory memory;
     readonly Instance runtime;
-    readonly ulong fuel;
+    readonly ulong? fuel;
     readonly object owner = new();
     readonly Dictionary<(string Module, string Alias), (Function Function, bool[] Handles)> entries = [];
     bool disposed;
@@ -29,10 +29,10 @@ public sealed class Runtime : IDisposable
 
     public Runtime(string module, IEnumerable<string>? dependencies = null, string? runtimePath = null,
         int initialPages = 32, int maxPages = 256, int stackBytes = 1 << 20,
-        int hostCapacity = 256, int workCapacity = 16384, ulong fuel = 100_000_000)
+        int hostCapacity = 256, int workCapacity = 16384, ulong? fuel = 100_000_000)
     {
         this.fuel = fuel;
-        engine = new Engine(new Config().WithFuelConsumption(true));
+        engine = new Engine(new Config().WithFuelConsumption(fuel.HasValue));
         store = new Store(engine);
         var compiled = new List<Module>();
         try
@@ -49,10 +49,11 @@ public sealed class Runtime : IDisposable
             Manifest = scripts[0].Manifest;
             ModuleName = scripts[0].Name;
 
-            store.Fuel = fuel;
+            if (fuel is ulong budget) store.Fuel = budget;
             memory = new Memory(store, initialPages, maxPages);
             using var rt = Module.FromFile(engine, runtimePath ?? Path.Combine(AppContext.BaseDirectory, "synmer.wasm"));
             runtime = new Instance(store, rt, memory);
+            Export(runtime, "_initialize").Invoke();
             var generics = new GenericInstances(ordered);
             Export(runtime, "ss_init").Invoke(generics.TypeCount, hostCapacity, workCapacity, stackBytes, maxPages);
             int globalId = 0;
@@ -175,9 +176,7 @@ public sealed class Runtime : IDisposable
         var imports = new Dictionary<(string, string), object>
         {
             [("env", "memory")] = memory,
-            [("env", "functions")] = functions,
-            [("math", "sinf")] = Function.FromCallback<float, float>(store, MathF.Sin),
-            [("math", "cosf")] = Function.FromCallback<float, float>(store, MathF.Cos)
+            [("env", "functions")] = functions
         };
         foreach (string name in new[] { "ss_alloc", "ss_push", "ss_pop", "ss_root_get", "ss_root_set", "ss_is", "ss_vtable", "ss_interface",
             "ss_delegate_combine", "ss_delegate_remove", "ss_delegate_equal" })
@@ -189,6 +188,11 @@ public sealed class Runtime : IDisposable
             {
                 string source = import.ModuleName, name = import.Name;
                 if (imports.TryGetValue((source, name), out var value)) return value;
+                if (source == "math" && name is "sinf" or "cosf" or "tanf" or "asinf" or "acosf" or "atanf" or "atan2f"
+                    or "sincosf" or "sinhf" or "coshf" or "tanhf" or "asinhf" or "acoshf" or "atanhf" or "cbrtf"
+                    or "expf" or "logf" or "log2f" or "log10f" or "log_base" or "powf" or "scalbnf" or "fmaf"
+                    or "remainderf" or "round_digits_mode")
+                    return imports[(source, name)] = Export(runtime, name);
                 if (source == "env" && name == "callback_slots")
                     return callbackSlots ??= RegisterCallbackSlots();
                 if (source == "env" && item.Symbols.TryGetValue(name, out value)) return value;
@@ -232,7 +236,7 @@ public sealed class Runtime : IDisposable
 
     object? Invoke(Function function, ValueBox[] arguments)
     {
-        store.Fuel = fuel;
+        if (fuel is ulong budget) store.Fuel = budget;
         try { return function.Invoke(arguments); }
         catch (WasmtimeException)
         {

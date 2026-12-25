@@ -32,7 +32,7 @@ dotnet runtime/bin/Debug/net8.0/SynmerScript.Host.dll --dependency Game.wasm Mod
 | `stackBytes` | 1048576 | 所有脚本模块共用的影子栈字节数，独立于 Wasm 调用栈和 C 链接栈 |
 | `hostCapacity` | 256 | 同时保留的宿主强根槽数 |
 | `workCapacity` | 16384 | 标记工作表中可同时等待扫描的块数 |
-| `fuel` | 100000000 | 初始化阶段和每次外部 Wasm 调用的燃料预算。脚本内嵌套调用共用当次预算 |
+| `fuel` | 100000000 | `ulong?`。数值指定初始化阶段和每次外部 Wasm 调用的燃料预算。`new Runtime(module, fuel: null)` 在创建引擎时关闭燃料计量 |
 
 | 编号 | 接口 | 状态 | 可观察结果与限制 |
 |---|---|:---:|---|
@@ -48,7 +48,9 @@ dotnet runtime/bin/Debug/net8.0/SynmerScript.Host.dll --dependency Game.wasm Mod
 
 ## Wasm ABI 2 至 5
 
-C 运行时使用 C11、`-O2`、wasm32、bulk memory 和 65536 字节的链接栈，导入 `env.memory`，无入口函数。下表中没有返回标注的导出返回 `void`。未另注明的参数和结果为按无符号解释的 `i32`，地址是线性内存字节偏移。根句柄为 `i64`。加载顺序为校验脚本、实例化 C 运行时、登记全部模块、按依赖顺序实例化脚本、`ss_start`。
+`synmer.wasm` 包含 [C 运行时](../../runtime/synmer.c)和[数学库](stdlib.md#mathf)，使用 C11、`-O3`、`wasm32-wasi` reactor、bulk memory 和 65536 字节的链接栈。唯一导入为 `env.memory`。宿主先校验脚本，实例化 C 运行时并调用一次 `_initialize()`，再调用 `ss_init`，登记全部模块，按依赖顺序实例化脚本，最后调用 `ss_start`。
+
+下表中没有返回标注的导出返回 `void`。未另注明的参数和结果为按无符号解释的 `i32`，地址是线性内存字节偏移。根句柄为 `i64`。
 
 ### 加载与固定区
 
@@ -72,11 +74,11 @@ C 运行时使用 C11、`-O2`、wasm32、bulk memory 和 65536 字节的链接�
 
 | 编号 | 导入或能力 | 状态 | 绑定规则与失败条件 |
 |---|---|:---:|---|
-| RT-301 | `env.memory` | ✅ | C 运行时和所有脚本导入同一块新建的 wasm32 内存，共用堆、类型表和影子栈。导入签名或最小页数不满足时实例化失败 |
+| RT-301 | `env.memory` | ✅ | C 运行时和脚本通过同一块 wasm32 内存共用堆、类型表和影子栈。数学库的 C 栈和查找表也计入初始内存。导入签名或最小页数不满足时实例化失败 |
 | RT-302 | `env.static_base`、`env.type_N` | ✅ | 由各模块自身的不可变 `i32` 全局量提供。普通类型按模块区分，重复的封闭泛型类型绑定到同一全局编号 |
 | RT-303 | `synmer:模块名` | 🟡 | 只解析当前模块声明的依赖，可访问目标的 `static_base`、`generic_static_N`、`type_N` 和 `links` 中列出的链接函数。未声明依赖、缺少符号或函数签名不符时加载失败 |
 | RT-304 | `synmer` | 🟡 | 只向脚本开放 `ss_alloc`、`ss_push`、`ss_pop`、`ss_root_get`、`ss_root_set`、`ss_is`、`ss_vtable`、`ss_interface` 和 RT-315、RT-316 的委托运算。初始化、显式收集、根申请和释放由宿主管理 |
-| RT-305 | `math.sinf`、`math.cosf` | 🟡 | `f32 → f32`，由 C# `MathF.Sin` 和 `MathF.Cos` 实现。非有限输入返回 NaN |
+| RT-305 | `math` | ✅ | [宿主](../../runtime/Runtime.cs)按名称白名单从同一个 `synmer.wasm` 实例解析数学函数，缓存并复用 Wasm 函数引用。例如 `math.sinf` 绑定到 `sinf` 导出。未知符号及签名不匹配会使加载失败，见 [BE-411](compiler.md) |
 | RT-306 | 宿主入口登记 | ✅ | 每个 `entries` 别名必须定位到实际函数，句柄标记数等于 Wasm 参数数。按模块和别名索引。缺少声明的链接导出或入口时加载失败 |
 | RT-307 | WASI 与游戏引擎回调 | ⬜ | 本地宿主当前不提供 WASI 导入或游戏引擎回调注册接口 |
 | RT-308 | `env.functions` | ✅ | 动态调用共用固定长度的 `funcref` 表。每个类的连续区间以 `slotCount` 个类虚槽开头，随后按接口全局编号排列各接口的方法段。继承的槽位可复用同一函数引用 |
@@ -140,7 +142,7 @@ C 运行时使用 C11、`-O2`、wasm32、bulk memory 和 65536 字节的链接�
 | RT-601 | 加载失败 | ✅ | 文件、清单、模块图、导入、类型注册或启动失败会终止构造并释放本次运行时。不会返回半初始化实例 |
 | RT-602 | 宿主调用错误 | ✅ | 未知入口、参数数目或装箱类型错误、跨运行时根在进入 Wasm 前引发 `ArgumentException`。这类错误不关闭 Store |
 | RT-603 | 执行期 trap | ✅ | 包括脚本溢出、越界、非法根、容量耗尽等。宿主捕获 `WasmtimeException` 后关闭整个运行时并重新抛出，trap 的具体异常为 `TrapException`。其他模块和根同时失效 |
-| RT-604 | 燃料 | 🟡 | 每次宿主进入 Wasm 前重置预算，包括根操作与显式 GC。内部跨模块调用不重置。耗尽时 trap，燃料不等于墙钟超时 |
+| RT-604 | 燃料 | 🟡 | 启用计量时，每次宿主进入 Wasm 前重置预算，包括根操作与显式 GC。内部跨模块调用共享预算。耗尽时 trap，燃料不等于墙钟超时。`fuel: null` 关闭整个引擎的燃料计量，宿主跳过预算设置，无限循环无法通过燃料耗尽终止 |
 | RT-605 | `Dispose()` | ✅ | 正常释放 Store 和 Engine，重复释放安全。关闭后调用有效入口、读内存、收集及操作原有根均抛 `ObjectDisposedException` |
 | RT-606 | 热重载与故障恢复 | ⬜ | 模块集合加载后固定。不能单独卸载模块、在原 Store 中恢复 trap 或把对象偏移和句柄迁移到新运行时 |
 | RT-607 | 多线程与重入 | ⬜ | 仅约定单线程、同步、非重入使用。无并发调用同步和可重入用户回调协议 |

@@ -121,6 +121,9 @@ partial class FunctionEmitter
             case IParameterReferenceOperation p: return Variable(p.Parameter);
             case IInstanceReferenceOperation instance:
                 return new(Closed(instance.Type!), Receiver(instance));
+            case IFieldReferenceOperation { Field.CorrespondingTupleField: { } element } tuple
+                when Compiler.FloatPair(Closed(tuple.Instance!.Type!)):
+                return new(Closed(tuple.Type!), Add(StorageAddress(tuple.Instance, owner), element.Name == "Item1" ? 0 : 4));
             case IMemberReferenceOperation field when field.Member is IFieldSymbol or IEventSymbol:
                 var symbol = binding.Member(field.Member);
                 if (!compiler.Layouts.Offsets.TryGetValue(symbol, out int offset))

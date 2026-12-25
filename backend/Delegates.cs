@@ -79,20 +79,24 @@ partial class WasmModule
 
     public string MethodTarget(IMethodSymbol method, SyntaxNode site, IMethodSymbol invoke, bool boundExtension)
     {
-        bool intrinsic = SymbolEqualityComparer.Default.Equals(method.ContainingType, Compiler.MathF);
-        var instruction = intrinsic ? MathInstruction(method, site) : null;
-        var target = intrinsic ? "$math" + method.Name : MethodName(method, site);
+        var math = MathCode(method, site);
+        var target = math == null ? MethodName(method, site) : "$math" + math;
         var id = !method.IsStatic ? target : (boundExtension ? "$bound" : "$static") + target;
         if (callbackIndices.TryGetValue(id, out var index)) return index;
         // Every table entry takes a target first, even for a static method.
         if (method.IsStatic)
         {
-            var args = new StringBuilder();
-            if (FunctionEmitter.Aggregate(invoke.ReturnType)) args.Append(" (local.get $dest)");
-            if (boundExtension) args.Append(" (local.get $this)");
-            foreach (var p in invoke.Parameters) args.Append($" (local.get $p{p.Ordinal})");
-            instruction ??= $"call {target}";
-            helpers.AppendLine($"(func {id} {FunctionEmitter.Signature(invoke)} ({instruction}{args}))");
+            var args = invoke.Parameters.Select(p => $"(local.get $p{p.Ordinal})").ToArray();
+            string body;
+            if (math != null)
+                body = MathCall(method, math, "(local.get $dest)", args);
+            else
+            {
+                string dest = FunctionEmitter.Aggregate(invoke.ReturnType) ? " (local.get $dest)" : "";
+                string receiver = boundExtension ? " (local.get $this)" : "";
+                body = $"(call {target}{dest}{receiver} {string.Join(' ', args)})";
+            }
+            helpers.AppendLine($"(func {id} {FunctionEmitter.Signature(invoke)} {body})");
         }
         return RegisterCallback(id, invoke, CallbackKey(method, boundExtension), method.IsStatic ? null : method);
     }

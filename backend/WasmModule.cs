@@ -219,7 +219,6 @@ internal sealed partial class WasmModule
         "ss_pop" => ("synmer", "(param i32)"),
         "ss_root_get" => ("synmer", "(param i64) (result i32)"),
         "ss_root_set" => ("synmer", "(param i64 i32)"),
-        "sinf" or "cosf" => ("math", "(param f32) (result f32)"),
         _ => throw new ArgumentException($"Unknown script runtime import '{name}'.")
     };
 
@@ -263,6 +262,16 @@ internal sealed partial class WasmModule
             module.AppendLine($"(import \"{Escape(key.Source)}\" \"{key.Name}\" (global {id} i32))");
         foreach (var (method, import) in imports)
             module.AppendLine($"(import \"{Escape(import.Source)}\" \"{Escape(import.Name)}\" (func {import.Id} {FunctionEmitter.Signature(method)}))");
+        foreach (var (name, method) in mathImports)
+        {
+            string signature = name switch
+            {
+                "sincosf" => "(param f32) (result i64)",
+                "round_digits_mode" => "(param f32 i32 i32) (result f32)",
+                _ => FunctionEmitter.Signature(method, names: false)
+            };
+            module.AppendLine($"(import \"math\" \"{name}\" (func $math_{name} {signature}))");
+        }
         foreach (string name in runtime)
         {
             var (source, signature) = RuntimeImport(name);
