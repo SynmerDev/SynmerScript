@@ -76,7 +76,9 @@ partial class WasmModule
         }
         mathImports.TryAdd(code, method);
         var call = $"(call $math_{code} {string.Join(' ', args)})";
-        return code == "sincosf" ? $"(i64.store align=4 {destination} {call})" : call;
+        // The library packs both components into one i64. The destination has tuple alignment.
+        return code == "sincosf"
+            ? $"(i64.store align={Compiler.Layouts.AlignmentOf(method.ReturnType)} {destination} {call})" : call;
     }
 
     static string? ConstantRound(IInvocationOperation invocation, string x)

@@ -1,8 +1,6 @@
 using System.Collections.Immutable;
 using System.Text;
 using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Operations;
 
 namespace SynmerScript;
@@ -163,12 +161,13 @@ internal sealed partial class FunctionEmitter
         string value;
         if (conversion.IsIdentity)
             value = Aggregate(element) ? address : ReadAddress(element, address);
+        else if (elementType is INamedTypeSymbol { IsTupleType: true } from &&
+                 variable.Symbol.Type is INamedTypeSymbol { IsTupleType: true } to)
+            // foreach casts each element to the iteration variable's declared type.
+            value = ConvertTuple(from, to, ReadAddress(element, address), CheckedContext(loop.Syntax), variable.Syntax,
+                explicitCast: true, destination: null);
         else
-        {
-            var context = loop.Syntax.Ancestors().OfType<CheckedStatementSyntax>().FirstOrDefault();
-            value = Converted(conversion, new(element, address), slot.Type,
-                context?.IsKind(SyntaxKind.CheckedStatement) == true, variable.Syntax);
-        }
+            value = Converted(conversion, new(element, address), slot.Type, CheckedContext(loop.Syntax), variable.Syntax);
         string item = Finish(Store(slot, value));
         string step = $"(local.set {index} {Add(Get(index), 1)})";
         return $"{snapshot}\n{Loop(loop, test, item: item, step: step)}{release}";

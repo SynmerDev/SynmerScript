@@ -137,6 +137,10 @@ internal sealed partial class FunctionEmitter
         return Operation(kind, target, value, Constant(target, 1), op.IsChecked, op.Syntax);
     }
 
+    static bool CheckedContext(SyntaxNode site) =>
+        site.AncestorsAndSelf().FirstOrDefault(n => n is CheckedExpressionSyntax or CheckedStatementSyntax)?.Kind()
+            is SyntaxKind.CheckedExpression or SyntaxKind.CheckedStatement;
+
     string NumericCompound(ICompoundAssignmentOperation op, SpecialType target, string left, string right)
     {
         var checkResult = op.IsChecked;
@@ -144,8 +148,7 @@ internal sealed partial class FunctionEmitter
         // still observes the enclosing checked/unchecked context.
         if (Narrow(target) && op.OperatorKind is BinaryOperatorKind.LeftShift or BinaryOperatorKind.UnsignedRightShift)
         {
-            var context = op.Syntax.Ancestors().FirstOrDefault(n => n is CheckedExpressionSyntax or CheckedStatementSyntax);
-            checkResult = context?.Kind() is SyntaxKind.CheckedExpression or SyntaxKind.CheckedStatement;
+            checkResult = CheckedContext(op.Syntax);
         }
         return Operation(op.OperatorKind, target, left, right, checkResult, op.Syntax);
     }

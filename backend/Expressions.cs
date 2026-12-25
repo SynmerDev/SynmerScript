@@ -36,8 +36,9 @@ partial class FunctionEmitter
             _ when IsLocation(op) => destination is { } slot ? Store(slot, Location(op).Place) : Read(Location(op)),
             IPropertyReferenceOperation p => PropertyGet(p, place),
             IDefaultValueOperation => Default(type, place),
-            ITupleOperation pair => FloatPair(pair, place),
-            IDeconstructionAssignmentOperation split => DeconstructPair(split, place),
+            ITupleOperation tuple => TupleValue((INamedTypeSymbol)type, tuple.Elements, place),
+            ITupleBinaryOperation comparison => CompareTuples(comparison),
+            IDeconstructionAssignmentOperation split => DeconstructPair(split, (INamedTypeSymbol)type, destination),
             ITypeParameterObjectCreationOperation parameter => Create(parameter, parameter.Initializer, place),
             IObjectCreationOperation creation => Create(creation, creation.Initializer, place),
             IWithOperation copy => With(copy, place),
@@ -76,22 +77,15 @@ partial class FunctionEmitter
 
     string Zero(ITypeSymbol type, string place) => $"(memory.fill {place} (i32.const 0) {I32(Size(type))})";
 
-    string FloatPair(ITupleOperation pair, string? destination)
-    {
-        string address = destination ?? Allocate(Closed(pair.Type!)).Place;
-        string first = Value(pair.Elements[0]);
-        string second = Value(pair.Elements[1]);
-        string store = $"(f32.store {address} {first}) (f32.store offset=4 {address} {second})";
-        return destination == null ? Block("i32", $"{store} {address}") : $"(block {store})";
-    }
-
-    string DeconstructPair(IDeconstructionAssignmentOperation split, string? destination)
+    string DeconstructPair(IDeconstructionAssignmentOperation split, INamedTypeSymbol type, Slot? destination)
     {
         static IOperation Unwrap(IOperation op) => op is IDeclarationExpressionOperation declaration
             ? declaration.Expression : op;
 
-        if (Unwrap(split.Target) is not ITupleOperation tuple || !Compiler.FloatPair(Closed(split.Value.Type!)))
-            throw Error(split.Syntax, "Expected a pair of floats.");
+        if (Unwrap(split.Target) is not ITupleOperation tuple ||
+            type.TupleElements is not [{ Type.SpecialType: System_Single }, { Type.SpecialType: System_Single }] ||
+            split.Value.Type == null || !SymbolEqualityComparer.Default.Equals(type, Closed(split.Value.Type)))
+            throw Error(split.Syntax, "Deconstruction requires a pair of floats.");
         // The RHS snapshot must survive assignments to either of its original elements.
         string pair = Temp("i32");
         string code = $"(local.set {pair} {Value(split.Value)})";
@@ -101,10 +95,10 @@ partial class FunctionEmitter
             if (target is IDiscardOperation) continue;
             if (target is not (ILocalReferenceOperation or IParameterReferenceOperation))
                 throw Error(target.Syntax, "Float pair deconstruction requires locals, parameters or discards.");
-            code += Store(Location(target), $"(f32.load offset={4 * i} {Get(pair)})");
+            code += Store(Location(target), Read(TupleElement(type, Get(pair), i)));
         }
-        return destination == null ? Block("i32", $"{code} {Get(pair)}")
-            : $"(block {code} (memory.copy {destination} {Get(pair)} (i32.const 8)))";
+        return destination is { } slot ? $"(block {code} {Store(slot, Get(pair))})"
+            : Block("i32", $"{code} {Get(pair)}");
     }
 
     string Default(ITypeSymbol type, string? destination = null)
@@ -129,13 +123,16 @@ partial class FunctionEmitter
         var to = Closed(op.Type!);
         if (destination != null && SymbolEqualityComparer.Default.Equals(from, to))
             return Value(op.Operand, destination);
-        return StandardConversion(from, to, Value(op.Operand), op.IsChecked, op.Syntax, op);
+        return StandardConversion(from, to, Value(op.Operand), op.IsChecked, op.Syntax, op, destination);
     }
 
     string StandardConversion(ITypeSymbol from, ITypeSymbol to, string value, bool check, SyntaxNode site,
-        IConversionOperation? bound = null)
+        IConversionOperation? bound = null, Slot? destination = null)
     {
         if (SymbolEqualityComparer.Default.Equals(from, to)) return value;
+        if (from is INamedTypeSymbol { IsTupleType: true } source && to is INamedTypeSymbol { IsTupleType: true } target)
+            return ConvertTuple(bound?.Operand.Type as INamedTypeSymbol ?? source, bound?.Type as INamedTypeSymbol ?? target,
+                value, check || CheckedContext(site), site, bound is { IsImplicit: false }, destination);
         compiler.CheckStandardConversion(from, to, site);
         if (from.IsReferenceType && to.IsReferenceType)
         {

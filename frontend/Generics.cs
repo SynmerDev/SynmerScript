@@ -23,8 +23,7 @@ internal sealed class Substitution
     public ITypeSymbol Type(ITypeSymbol type) => Substitute(type, this);
     public static ITypeSymbol RuntimeType(ITypeSymbol type) => Substitute(type, null);
 
-    // Tuple labels describe source access, but (float Sin, float Cos) and
-    // (float, float) must share one specialization, including inside Func<...>.
+    // Erase tuple labels recursively so layout and specialization share one identity.
     static ITypeSymbol Substitute(ITypeSymbol type, Substitution? binding)
     {
         if (type is ITypeParameterSymbol parameter && binding != null && binding.arguments.TryGetValue(parameter, out var argument))
@@ -248,7 +247,12 @@ partial class Compiler
 
         void Argument(ITypeSymbol argument)
         {
-            if (Scalar(argument) != SpecialType.None || FloatPair(argument)) return;
+            if (Scalar(argument) != SpecialType.None) return;
+            if (argument is INamedTypeSymbol { IsTupleType: true, TupleElements.Length: >= 2 } tuple)
+            {
+                foreach (var element in tuple.TupleElements) Argument(element.Type);
+                return;
+            }
             if (argument is not INamedTypeSymbol named || named.IsStatic || !IsScriptSymbol(named) && !FrameworkDelegate(named))
                 throw new CompileException($"Unsupported generic argument '{argument}'.");
             Use(argument);
@@ -274,6 +278,11 @@ partial class Compiler
             if (symbol is not INamedTypeSymbol named || !named.IsGenericType && named.TypeKind != TypeKind.Delegate) return;
             var type = (INamedTypeSymbol)Substitution.RuntimeType(named);
             if (!seen.Add(type)) return;
+            if (type.IsTupleType)
+            {
+                foreach (var element in type.TupleElements) Use(element.Type);
+                return;
+            }
             if (FrameworkDelegate(type))
             {
                 foreach (var argument in type.TypeArguments) Argument(argument);

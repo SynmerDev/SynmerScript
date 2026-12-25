@@ -45,7 +45,7 @@ public static class Rotation
 | `Exp`、`Log(float)`、`Log(float, float)`、`Log2`、`Log10`、`Pow`、`Cbrt` | C 数学库。指定底数的对数先处理 NaN 和特殊底数，再计算两个自然对数之商 |
 | `Sin`、`Cos`、`Tan`、`Asin`、`Acos`、`Atan`、`Atan2`、`SinCos`、`Sinh`、`Cosh`、`Tanh`、`Asinh`、`Acosh`、`Atanh` | C 数学库。`Atan2(y, x)` 先传纵坐标。`SinCos` 使用 `sincosf` 一次计算两个分量 |
 
-`SinCos` 返回 `(float Sin, float Cos)`，字段偏移为 0 和 4，整个值大小 8 字节、对齐 4 字节。C 函数用一个 `i64` 传回两个分量的位模式，脚本写入自己的结果区。元素名只影响源码访问，使用不同名称的同形元组共用泛型实例。宿主入口遵循聚合值限制，脚本可分别导出标量分量。
+`SinCos` 返回[值元组](language-subset.md#值元组) `(float Sin, float Cos)`。按元素顺序计算的字段偏移为 0 和 4，整个值大小 8 字节、对齐 4 字节。C 函数用一个 `i64` 传回两个分量的位模式，直接调用和方法组适配函数都按元组对齐写入调用方提供的结果区。宿主入口遵循聚合值限制，脚本可分别导出标量分量。
 
 同一运行时的脚本共用一个 `synmer.wasm` 实例。C 数学函数由宿主在加载时绑定，执行时由脚本直接调用 Wasm 函数。不同平台数学库的末位舍入和 NaN 位模式可能不同。`SinCos` 对大角度使用 C 库的参数归约，余弦分量与某些平台的 .NET 8 实现可能有明显差异。执行期 trap 遵循[运行时生命周期](runtime.md#失败与生命周期)。
 

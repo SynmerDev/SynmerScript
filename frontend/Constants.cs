@@ -15,11 +15,11 @@ internal static class Constants
         {
             // Declaration constants are checked before their type arguments are bound.
             // Only closed uses have layouts, including for framework delegates.
+            if (binding == null && type is ITypeParameterSymbol) return;
             if (binding == null && type is INamedTypeSymbol named &&
-                (named.IsGenericType && compiler.IsScriptSymbol(named) || compiler.FrameworkDelegate(named)))
+                (named.IsTupleType || named.IsGenericType && compiler.IsScriptSymbol(named) || compiler.FrameworkDelegate(named)))
             {
-                foreach (var argument in named.TypeArguments)
-                    if (argument is not ITypeParameterSymbol) CheckType(argument, site);
+                foreach (var argument in named.TypeArguments) CheckType(argument, site);
                 return;
             }
 
@@ -42,7 +42,7 @@ internal static class Constants
                 } conversion && (conversion.Operand.Type == null || !Closed(conversion.Operand.Type).IsValueType))
                 continue;
 
-            if (op != value && op.Type is { } type && !(op is IDefaultValueOperation && type is ITypeParameterSymbol))
+            if (op != value && op.Type is { } type)
                 CheckType(type, op.Syntax);
 
             switch (op)
@@ -66,7 +66,7 @@ internal static class Constants
                     if (!executable) throw Compiler.Error(op.Syntax, "This division or remainder would trap in a constant initializer.");
                     canFold = false;
                     break;
-                case ILiteralOperation or ILocalReferenceOperation or IDefaultValueOperation or IObjectCreationOperation
+                case ILiteralOperation or ITupleOperation or ILocalReferenceOperation or IDefaultValueOperation or IObjectCreationOperation
                     or IConversionOperation or IUnaryOperation or IBinaryOperation or IConditionalOperation:
                     break;
                 default:

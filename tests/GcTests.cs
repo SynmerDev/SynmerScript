@@ -71,6 +71,12 @@ public class HeapModules : Scripts
                     Big.Churn();
                     return link.Target is Big b ? b.Value + link.Weight : -1;
                 }
+                static (byte Tag, (Big Item, int Offset) Pair) MakeTuple() => (1, (Big.Make(40), Offset()));
+                public static int TupleRoot() {
+                    var value = MakeTuple();
+                    Big.Churn();
+                    return value.Tag + value.Pair.Item.Value + value.Pair.Offset;
+                }
                 static Big Current { get => Big.Make(11); set {} }
                 public static int Update() => (Current += new Big(22, true)).Value;
                 public static int Args(bool receiver) {
@@ -138,7 +144,7 @@ public class HeapModules : Scripts
             }
             """, ["Graph.Seed=seed", "Graph.StackOnly=stack", "Graph.Args=args", "Graph.View=view",
                 "Graph.Inline=inline", "Graph.Guard=guard", "Graph.Update=update", "Graph.Construct=construct",
-                "Graph.Conditional=conditional",
+                "Graph.Conditional=conditional", "Graph.TupleRoot=tuple",
                 "Graph.ExitScope=exit", "Graph.Cycle=cycle", "Graph.Head=head", "Graph.Clear=clear", "Graph.Fresh=fresh"],
             "--reference", FilePath("Pool.ref.dll"));
     }
@@ -202,6 +208,13 @@ public class GcTests(HeapModules scripts) : IClassFixture<HeapModules>
     {
         using var vm = scripts.Open();
         Assert.Equal(42, vm.Call("construct"));
+    }
+
+    [Fact]
+    public void NestedTupleKeepsReferenceAcrossCollection()
+    {
+        using var vm = scripts.Open();
+        Assert.Equal(42, vm.Call("tuple"));
     }
 
     [Fact]

@@ -102,15 +102,17 @@ partial class FunctionEmitter
     // on both sides of a user-defined call.
     string Converted(CommonConversion conversion, ITypeSymbol from, ITypeSymbol to, string value, bool check, SyntaxNode site)
     {
-        if (conversion.MethodSymbol is { } method)
-        {
-            var target = binding.Method(method, conversion.ConstrainedToType);
-            var parameter = target.Parameters[0];
-            value = StandardConversion(from, parameter.Type, value, check, site);
-            if (parameter.RefKind != RefKind.None) value = TemporaryAddress(parameter.Type, value);
-            value = CallOperator(target, site, value);
-            from = target.ReturnType;
-        }
-        return StandardConversion(from, to, value, check, site);
+        if (conversion.MethodSymbol == null) return StandardConversion(from, to, value, check, site);
+        var target = binding.Method(conversion.MethodSymbol, conversion.ConstrainedToType);
+        return ConvertBy(target, from, to, value, check, site);
+    }
+
+    string ConvertBy(IMethodSymbol target, ITypeSymbol from, ITypeSymbol to, string value, bool check, SyntaxNode site)
+    {
+        var parameter = target.Parameters[0];
+        value = StandardConversion(from, parameter.Type, value, check, site);
+        if (parameter.RefKind != RefKind.None) value = TemporaryAddress(parameter.Type, value);
+        value = CallOperator(target, site, value);
+        return StandardConversion(target.ReturnType, to, value, check, site);
     }
 }

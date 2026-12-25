@@ -76,6 +76,10 @@ public class MathModules : Scripts
             var (s, c) = f(x);
             return sine ? s : c;
             """);
+        Entry("NestedSinCos", "float x, bool sine", """
+            (bool First, (float S, float C) Pair) result = (sine, MathF.SinCos(x));
+            return result.First ? result.Pair.S : result.Pair.Item2;
+            """);
         Entry("E", "", "return MathF.E;");
         Entry("PI", "", "return Circle;");
         Entry("Tau", "", "return turn;");
@@ -228,8 +232,11 @@ public class MathFTests(MathModules scripts) : IClassFixture<MathModules>
         foreach (float x in Inputs.Concat(new[] { -MathF.PI, MathF.Tau, 123456.75f, -1e20f }))
         {
             // Use double precision for argument reduction, including very large finite angles.
-            Both(vm, "SinCos", (float)Math.Sin(x), 2, x, 1);
-            Both(vm, "SinCos", (float)Math.Cos(x), 2, x, 0);
+            float sin = (float)Math.Sin(x), cos = (float)Math.Cos(x);
+            Both(vm, "SinCos", sin, 2, x, 1);
+            Both(vm, "SinCos", cos, 2, x, 0);
+            Check(vm, "NestedSinCos", sin, 2, x, 1);
+            Check(vm, "NestedSinCos", cos, 2, x, 0);
         }
     }
 

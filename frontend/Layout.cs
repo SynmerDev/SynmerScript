@@ -17,7 +17,6 @@ internal sealed class Layouts
     static readonly TypeLayout HalfWord = new(2, 2, [], []);
     static readonly TypeLayout Word = new(4, 4, [], []);
     static readonly TypeLayout DoubleWord = new(8, 8, [], []);
-    static readonly TypeLayout FloatPairLayout = new(8, 4, [], []);
     static readonly TypeLayout Reference = new(4, 4, [0], []);
     // A delegate node holds a target reference, a function table index and the next node.
     static readonly TypeLayout Delegate = new(12, 4, [0, 8], []);
@@ -113,7 +112,7 @@ internal sealed class Layouts
                 TypeKind.Enum => Primitive(Scalar(type))!,
                 TypeKind.Interface => Reference,
                 TypeKind.Delegate => Delegate,
-                _ => Arrange(instances[type], isStatic: false, prefix)
+                _ => Arrange(instances[type], isStatic: false, prefix, Resolve)
             };
             foreach (var attribute in type.GetAttributes())
             {
@@ -134,40 +133,55 @@ internal sealed class Layouts
             return layout;
         }
 
-        TypeLayout Arrange(List<ISymbol> fields, bool isStatic, TypeLayout? prefix = null)
-        {
-            // A base reference points at the same payload. Hidden fields retain distinct declaring symbols.
-            int end = prefix?.Size ?? 0, alignment = prefix?.Alignment ?? 1;
-            var metadata = new List<FieldLayout>(fields.Count);
-            var references = prefix == null ? [] : new List<int>(prefix.References);
-            foreach (var field in fields)
-            {
-                var type = StorageType(field);
-                var slot = Primitive(type);
-                if (slot is null)
-                {
-                    if (type is not INamedTypeSymbol named ||
-                        (!instances.ContainsKey(named) && !Types.ContainsKey(named)))
-                        throw Error(Site(field), $"Unsupported field type '{type}'.");
-                    // Only by-value edges expand a definition. Roslyn rejects cycles along these edges.
-                    slot = named.IsReferenceType ? Reference : Define(named);
-                }
+        // Only by-value edges expand a definition. Roslyn rejects cycles along these edges.
+        TypeLayout? Resolve(INamedTypeSymbol type) =>
+            !instances.ContainsKey(type) ? null : type.IsReferenceType ? Reference : Define(type);
+    }
 
-                int offset = Align(end, slot.Alignment);
-                if (slot.Size > MaxSize - offset)
-                    throw Error(Site(field), "Field storage exceeds the 16 MiB layout limit.");
-                Offsets.Add(Key(field), offset);
-                string name = isStatic ? field.ContainingType.ToDisplayString(FullName) + "." + field.Name : field.Name;
-                metadata.Add(new FieldLayout(type.ToDisplayString(FullName), name, offset,
-                    type.SpecialType == SpecialType.None ? type.ContainingAssembly.Name : null));
-                foreach (int reference in slot.References)
-                    references.Add(offset + reference);
-                alignment = Math.Max(alignment, slot.Alignment);
-                end = offset + slot.Size;
+    // Roslyn exposes the logical sequence even when ValueTuple uses a nested Rest.
+    public TypeLayout Tuple(INamedTypeSymbol type, SyntaxNode? site, Func<INamedTypeSymbol, TypeLayout?>? resolve = null)
+    {
+        if (Types.TryGetValue(type, out var cached)) return cached;
+        if (type.TupleElements.Length < 2) throw Error(site, $"Unsupported script type '{type}'.");
+        var layout = Arrange(type.TupleElements, isStatic: false, resolve: resolve, tupleSite: site);
+        Types.Add(type, layout);
+        return layout;
+    }
+
+    TypeLayout Arrange(IReadOnlyList<ISymbol> fields, bool isStatic, TypeLayout? prefix = null,
+        Func<INamedTypeSymbol, TypeLayout?>? resolve = null, SyntaxNode? tupleSite = null)
+    {
+        // A base reference points at the same payload. Hidden fields retain distinct declaring symbols.
+        int end = prefix?.Size ?? 0, alignment = prefix?.Alignment ?? 1;
+        var metadata = new List<FieldLayout>(fields.Count);
+        var references = prefix == null ? [] : new List<int>(prefix.References);
+        foreach (var field in fields)
+        {
+            SyntaxNode? FieldSite() => field.ContainingType.IsTupleType ? tupleSite : Site(field);
+            var type = StorageType(field);
+            var slot = Primitive(type.SpecialType);
+            if (slot == null && type is INamedTypeSymbol named)
+            {
+                if (named.IsTupleType) slot = Tuple(named, FieldSite(), resolve);
+                else if (Types.TryGetValue(named, out var layout)) slot = named.IsReferenceType ? Reference : layout;
+                else slot = resolve?.Invoke(named);
             }
-            int size = Align(isStatic ? end : Math.Max(1, end), alignment);
-            return new TypeLayout(size, alignment, references, metadata);
+            if (slot == null) throw Error(FieldSite(), $"Unsupported field type '{type}'.");
+
+            int offset = Align(end, slot.Alignment);
+            if (slot.Size > MaxSize - offset)
+                throw Error(FieldSite(), "Field storage exceeds the 16 MiB layout limit.");
+            Offsets.Add(Key(field), offset);
+            string name = isStatic ? field.ContainingType.ToDisplayString(FullName) + "." + field.Name : field.Name;
+            metadata.Add(new FieldLayout(type.ToDisplayString(FullName), name, offset,
+                type.SpecialType == SpecialType.None ? type.ContainingAssembly.Name : null));
+            foreach (int reference in slot.References)
+                references.Add(offset + reference);
+            alignment = Math.Max(alignment, slot.Alignment);
+            end = offset + slot.Size;
         }
+        int size = Align(isStatic ? end : Math.Max(1, end), alignment);
+        return new TypeLayout(size, alignment, references, metadata);
     }
 
     static ISymbol Key(ISymbol field) => (field as IFieldSymbol)?.AssociatedSymbol ?? field;
@@ -176,10 +190,13 @@ internal sealed class Layouts
     public int AlignmentOf(ITypeSymbol type) => Storage(type).Alignment;
     public IReadOnlyList<int> ReferencesOf(ITypeSymbol type) => Storage(type).References;
 
-    TypeLayout Storage(ITypeSymbol type) =>
-        Primitive(type) ?? (type.IsReferenceType ? Reference : Types[(INamedTypeSymbol)Substitution.RuntimeType(type)]);
-
-    static TypeLayout? Primitive(ITypeSymbol type) => FloatPair(type) ? FloatPairLayout : Primitive(type.SpecialType);
+    TypeLayout Storage(ITypeSymbol type)
+    {
+        if (Primitive(type.SpecialType) is { } scalar) return scalar;
+        if (type.IsReferenceType) return Reference;
+        var named = (INamedTypeSymbol)Substitution.RuntimeType(type);
+        return named.IsTupleType ? Tuple(named, null) : Types[named];
+    }
 
     static TypeLayout? Primitive(SpecialType type) => type switch
     {
@@ -197,28 +214,43 @@ internal sealed class Layouts
         foreach (var field in fields)
         {
             if (compiler.FieldInitializer(field) is not { } init) continue;
-
             // The initializer operation includes the conversion to the declared field type.
-            var initializer = init.Syntax;
-            var value = init.Value;
-            if (value is IDefaultValueOperation) continue;
+            Write(init.Value, field, StorageType(field), OffsetOf(field));
+        }
+
+        void Write(IOperation value, ISymbol field, ITypeSymbol type, int offset)
+        {
+            if (value is IDefaultValueOperation) return;
+            if (type is INamedTypeSymbol { IsTupleType: true } tuple)
+            {
+                if (value is IConversionOperation { OperatorMethod: null, Operand: ITupleOperation literal })
+                    value = literal;
+                if (value is ITupleOperation tupleValue)
+                {
+                    for (int i = 0; i < tupleValue.Elements.Length; ++i)
+                    {
+                        var item = tuple.TupleElements[i];
+                        Write(tupleValue.Elements[i], field, item.Type, offset + OffsetOf(item));
+                    }
+                    return;
+                }
+            }
             if (!value.ConstantValue.HasValue)
             {
                 // After specialization, identity and reference conversions preserve
                 // the zero representation of default. Boxing and unboxing do not.
                 if (value is IConversionOperation { OperatorMethod: null, Operand: IDefaultValueOperation operand })
                 {
-                    if (operand.Type == null) continue;
+                    if (operand.Type == null) return;
                     var from = new Substitution(field.ContainingType).Type(operand.Type);
-                    var type = StorageType(field);
-                    compiler.CheckStandardConversion(from, type, initializer);
+                    compiler.CheckStandardConversion(from, type, value.Syntax);
                     if (SymbolEqualityComparer.Default.Equals(from, type) ||
-                        from.IsReferenceType && type.IsReferenceType) continue;
+                        from.IsReferenceType && type.IsReferenceType) return;
                 }
-                throw Error(initializer, "Static fields require a constant initializer or default.");
+                throw Error(value.Syntax, "Static fields require a constant initializer or default.");
             }
 
-            var data = bytes.AsSpan(OffsetOf(field));
+            var data = bytes.AsSpan(offset);
             switch (value.ConstantValue.Value)
             {
                 case null: break;
@@ -233,7 +265,7 @@ internal sealed class Layouts
                 case ulong n: BinaryPrimitives.WriteUInt64LittleEndian(data, n); break;
                 case float n: BinaryPrimitives.WriteSingleLittleEndian(data, n); break;
                 case double n: BinaryPrimitives.WriteDoubleLittleEndian(data, n); break;
-                default: throw Error(initializer, "Unsupported static field initializer.");
+                default: throw Error(value.Syntax, "Unsupported static field initializer.");
             }
         }
     }

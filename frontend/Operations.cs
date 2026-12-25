@@ -273,6 +273,33 @@ partial class Compiler
         }
     }
 
+    // Tuple operations expose the converted types but omit the individual operators.
+    // Bind typed placeholders at the original site to retain constraints and checked context.
+    static ExpressionSyntax TupleOperand(ITypeSymbol type) => SyntaxFactory.DefaultExpression(
+        SyntaxFactory.ParseTypeName(type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)));
+
+    public CommonConversion TupleConversion(ITypeSymbol from, ITypeSymbol to, SyntaxNode site, bool explicitCast)
+    {
+        var model = Model(site);
+        return explicitCast
+            ? model.ClassifyConversion(site.SpanStart, TupleOperand(from), to, isExplicitInSource: true).ToCommonConversion()
+            : model.Compilation.ClassifyCommonConversion(from, to);
+    }
+
+    public IBinaryOperation? TupleComparison(ITupleBinaryOperation op, ITypeSymbol left, ITypeSymbol right)
+    {
+        var model = Model(op.Syntax);
+        var kind = op.OperatorKind == BinaryOperatorKind.Equals ? SyntaxKind.EqualsExpression : SyntaxKind.NotEqualsExpression;
+        var comparison = SyntaxFactory.BinaryExpression(kind, TupleOperand(left), TupleOperand(right));
+        int position = op.Syntax.SpanStart;
+        var statement = SyntaxFactory.ReturnStatement(comparison);
+        if (model.TryGetSpeculativeSemanticModel(position, statement, out var body))
+            return body.GetOperation(statement.Expression!) as IBinaryOperation;
+        var initializer = SyntaxFactory.EqualsValueClause(comparison);
+        return model.TryGetSpeculativeSemanticModel(position, initializer, out var field)
+            ? field.GetOperation(initializer.Value) as IBinaryOperation : null;
+    }
+
     // Roslyn supplies these implicit operations outside the ordinary operand tree.
     // Resolve them once in the defining compilation, including for published source.
     public (ITypeSymbol Element, CommonConversion Conversion) Iteration(IForEachLoopOperation loop)

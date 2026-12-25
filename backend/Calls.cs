@@ -157,8 +157,10 @@ partial class FunctionEmitter
         var type = (INamedTypeSymbol)Closed(op.Type!);
         if (Scalar(type) != None) return Default(type);
         if (compiler.IsView(type)) throw Error(op.Syntax, "Construct views from inline arrays.");
-        var setup = new StringBuilder();
         var creation = op as IObjectCreationOperation;
+        if (type.IsTupleType && creation is { Arguments.Length: > 0 and < 8 })
+            return TupleValue(type, creation.Arguments, destination, initializer);
+        var setup = new StringBuilder();
         var args = creation == null ? [] : Arguments(creation.Arguments, setup);
         string receiver;
         if (type.IsReferenceType)

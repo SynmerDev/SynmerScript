@@ -24,6 +24,17 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Executi
 | 宿主参数错误 | 检查 `ArgumentException`，随后在同一实例上成功调用有效入口 |
 | 执行期 trap | 检查 `TrapException`。宿主生命周期用例再检查关闭后的 `ObjectDisposedException`。直接测试 C 导出时独立创建 Store |
 
+## 值元组
+
+[TupleTests.cs](../../tests/TupleTests.cs) 覆盖 FE-210。可用 `dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Tuple|DisplayName~FE-210"` 同时执行元组用例、GC 用例和前端诊断。
+
+| 编号 | 验证内容 |
+|---|---|
+| FE-805、BE-203、BE-212 | `ValuesAndConversions` 在两种优化设置下验证静态初值、泛型返回、嵌套副本、按引用修改、内联数组、长元组、具名构造实参、闭包捕获和受检窄化 trap |
+| BE-307、BE-412 | `ComparisonOrder` 检查两侧操作数的求值顺序、逐元素转换与比较的短路、重载、空引用、委托、NaN 和受检用户转换 |
+| FE-802、FE-803、BE-502 | `LayoutAndModuleIdentity` 核对混合字段对齐与嵌套引用偏移，跨模块读取具名结果和字段，用不同元素名访问同一个泛型静态字段 |
+| BE-206、RT-504 | [GcTests.cs](../../tests/GcTests.cs) 的 `NestedTupleKeepsReferenceAcrossCollection` 在构造后续元素和返回后触发回收，验证嵌套元组中先写入的对象仍存活 |
+
 ## MathF 数学库
 
 [MathFTests.cs](../../tests/MathFTests.cs) 覆盖 [MathF 的 3 个常量和 44 个方法签名](stdlib.md#mathf)。`MathModules` 为每个签名编译直接调用和方法组委托调用两种入口。带 `Via` 前缀的入口通过 `Func` 调用，覆盖 FE-408、BE-315 和 RT-314。数值和 trap 用例在 Binaryen `-O2` 与 `-O0` 下分别执行。`RoundLowering` 的两组参数选择常量或动态实参，检查优化前的 WAT。
@@ -39,7 +50,7 @@ dotnet test tests/SynmerScript.Tests.csproj -c Release --filter "FullyQualifiedN
 | FE-701、BE-410、BE-411 | `BinaryAndScaling` 两两组合输入，检查 `Min`、`Max`、`MinMagnitude`、`MaxMagnitude`、`CopySign` 和 `IEEERemainder`，覆盖同幅异号与有符号零。对 `ScaleB` 检查正负指数、溢出和下溢 |
 | FE-701、BE-411、RT-305 | `FusedMultiplyAdd` 检查一次舍入、乘积相消、中间乘积超出单精度范围、次正规数、有符号零和非有限参数 |
 | FE-701、BE-411、RT-305 | `ElementaryFunctions` 对照 `Exp`、两种 `Log`、`Log2`、`Log10`、`Cbrt`、`Pow`、`Sin`、`Cos`、`Tan`、`Asin`、`Acos`、`Atan`、`Atan2` 及六种双曲和反双曲函数。二元函数包括特殊底数、定义域边界和不同象限 |
-| FE-210、FE-701、BE-411 | `SinCosComponents` 通过具名字段和委托返回值解构分别导出正弦、余弦，核对分量顺序、零的符号、大角度和非有限输入 |
+| FE-210、FE-701、BE-411 | `SinCosComponents` 通过具名字段、委托返回值解构及嵌套元组的分量访问分别导出正弦、余弦，核对分量顺序、零的符号、大角度和非有限输入 |
 | FE-701、BE-410、BE-411、RT-305 | `RoundingOverloads` 核对全部四个 `Round` 重载，遍历 0 至 6 位、五种舍入模式及其组合。覆盖常量、动态参数与方法组，中点及相邻值和 `1e8f` 缩放边界。`RoundLowering` 检查常量向负无穷舍入生成 `f32.floor`，仅动态样例导入 `math.round_digits_mode` |
 | FE-701、BE-410、BE-411、RT-603 | `InvalidArgumentsTrap` 检查 `Sign(NaN)`、越界位数和非法模式触发 `TrapCode.Unreachable`，并确认发生 trap 后运行时已关闭 |
 
@@ -112,7 +123,7 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Delegat
 | FE-101、FE-102、FE-103、FE-107 | `MultipleFilesShareNamesAndConstants` 跨文件绑定两种命名空间、全局导入、静态导入、别名与嵌套枚举，条件编译选中结果 11。未导出的公开方法不能调用。拒绝覆盖两种诊断指令 |
 | FE-104、FE-105、FE-106、FE-108、FE-109 | 拒绝顶级语句、partial、file、Flags、泛型虚方法、泛型接口实例方法、变体与不满足约束的类型。`ModuleTests.InvalidCompilerOptions` 拒绝传入项目文件。`StaticBytesAndArrayStride` 接受内联数组特性 |
 | FE-201、FE-202、FE-205、FE-206 | `IntegerResults`、`FloatingPointAndMath`、`MultipleFilesShareNamesAndConstants`、`CallsAndCopies` 验证标量、枚举、类型推断、两种 default 及命名常量。拒绝未赋值局部量和含禁用运算的常量 |
-| FE-203、FE-204、FE-208、FE-209、FE-210、FE-211、FE-212 | 接受 `??`、后缀 `!` 和 `sizeof(int)`。拒绝 `sizeof(decimal)`、char、decimal、两种本机整数、字符串、nameof、可空值类型、`(int, int)`、object 和装箱比较。字段和索引器的条件访问产生 `int?` 时，即使随后使用 `?? 0` 也拒绝编译 |
+| FE-203、FE-204、FE-208、FE-209、FE-210、FE-211、FE-212 | 接受 `??`、后缀 `!`、`sizeof(int)` 和 `(int, int)` 返回值。拒绝 `sizeof(decimal)`、char、decimal、两种本机整数、字符串、nameof、可空值类型、object、装箱比较、含字符串的元组和超出浮点二元组范围的解构。字段和索引器的条件访问产生 `int?` 时，即使随后使用 `?? 0` 也拒绝编译 |
 | FE-207、FE-213、FE-214 | `CallsAndCopies` 检查引用身份，`MultipleFilesShareNamesAndConstants` 检查别名。拒绝同布局异名结构体的隐式赋值，逐项验证 CS8600、CS8601、CS8602、CS8603、CS8604、CS8618、CS8625 |
 | FE-301、FE-302、FE-305、FE-307、FE-308、FE-310、FE-311、FE-313、FE-314、FE-315 | `CallsAndCopies` 验证密封类、只读结构体、构造顺序、必填字段、显式访问器和标量 new()。`InvalidObjectsTrap` 的 uninitialized 行展示宿主直接构造后读取未初始化引用的后果。接受结构体字段初值、自定义无参结构体构造器、目标类型推断的类构造和显式 init。拒绝结构体带字段初值却缺少实例构造器、在普通方法中写入 `init` 属性、只读赋值、漏填 required、嵌套成员初始化 |
 | FE-306、FE-308、FE-311、FE-315、BE-304、BE-305 | `AutoProperties` 在两种优化设置下验证字段和属性初值的顺序、构造器链、私有 setter、必填 `init`、只读结构体和 `with` 复制。`ChecksSource` 拒绝越权写入只读或 `init` 属性、漏填必填属性、非法静态初值及缺少构造器的带初值结构体 |

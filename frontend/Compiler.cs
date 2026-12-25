@@ -261,19 +261,20 @@ internal sealed partial class Compiler
         CheckDelegateVariance(from, to, site);
     }
 
-    public static bool FloatPair(ITypeSymbol type) => type is INamedTypeSymbol
-    {
-        IsTupleType: true,
-        TupleElements: [{ Type.SpecialType: SpecialType.System_Single }, { Type.SpecialType: SpecialType.System_Single }]
-    };
-
     public void RequireType(ITypeSymbol type, SyntaxNode? site, bool allowView = false)
     {
-        if (FloatPair(type)) return;
         if (Scalar(type) != SpecialType.None && (type.TypeKind != TypeKind.Enum ||
             Layouts.Types.ContainsKey((INamedTypeSymbol)type))) return;
-        if (type is INamedTypeSymbol { IsStatic: false } named &&
-            Layouts.Types.ContainsKey((INamedTypeSymbol)Substitution.RuntimeType(named))) return;
+        if (type is INamedTypeSymbol { IsStatic: false } named)
+        {
+            var runtime = (INamedTypeSymbol)Substitution.RuntimeType(named);
+            if (runtime.IsTupleType)
+            {
+                Layouts.Tuple(runtime, site);
+                return;
+            }
+            if (Layouts.Types.ContainsKey(runtime)) return;
+        }
         if (allowView && IsView(type))
         {
             var element = ((INamedTypeSymbol)type).TypeArguments[0];
