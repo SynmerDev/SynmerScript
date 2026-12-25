@@ -40,6 +40,8 @@ partial class FunctionEmitter
             IObjectCreationOperation creation => Create(creation, creation.Initializer, place),
             IWithOperation copy => With(copy, place),
             IInvocationOperation call => Invoke(call, place),
+            IDelegateCreationOperation creation => CreateDelegate(creation, (INamedTypeSymbol)type),
+            IEventAssignmentOperation assignment => EventAssignment(assignment),
             IConversionOperation conversion => Convert(conversion, destination),
             IIsTypeOperation test => IsPattern(test.ValueOperand, test),
             IIsPatternOperation test => IsPattern(test.Value, test.Pattern),
@@ -101,7 +103,7 @@ partial class FunctionEmitter
         IConversionOperation? bound = null)
     {
         if (SymbolEqualityComparer.Default.Equals(from, to)) return value;
-        Compiler.CheckBoxing(from, to, site);
+        compiler.CheckStandardConversion(from, to, site);
         if (from.IsReferenceType && to.IsReferenceType)
         {
             var implicitCast = bound?.Conversion.IsImplicit ?? compiler.Compilation.ClassifyConversion(from, to).IsImplicit;
@@ -152,7 +154,7 @@ partial class FunctionEmitter
         var source = Closed(op.Value.Type);
         if (op.ValueConversion.MethodSymbol == null)
         {
-            Compiler.CheckBoxing(source, type, op.Syntax);
+            compiler.CheckStandardConversion(source, type, op.Syntax);
             return source.IsValueType ? Value(op.Value, destination) : Coalesce(Value(op.Value), Value(op.WhenNull));
         }
         var left = Value(op.Value);
@@ -168,6 +170,8 @@ partial class FunctionEmitter
     {
         var left = op.LeftOperand;
         var right = op.RightOperand;
+        if (left.Type?.TypeKind == TypeKind.Delegate || right.Type?.TypeKind == TypeKind.Delegate)
+            return DelegateOperation(op.OperatorKind, Value(left), Value(right));
         if (op.OperatorKind is BinaryOperatorKind.Equals or BinaryOperatorKind.NotEquals &&
             (left.Type?.IsReferenceType == true || right.Type?.IsReferenceType == true))
         {

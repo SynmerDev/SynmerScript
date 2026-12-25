@@ -11,6 +11,7 @@ internal sealed partial class FunctionEmitter
     readonly Compiler compiler;
     readonly IMethodSymbol method;
     readonly ScriptMethod function;
+    ScriptScope scope;
     Substitution binding => function.Binding;
     ITypeSymbol Closed(ITypeSymbol type) => binding.Type(type);
     readonly Dictionary<ISymbol, Slot> variables = new(SymbolEqualityComparer.Default);
@@ -26,6 +27,7 @@ internal sealed partial class FunctionEmitter
         this.compiler = module.Compiler;
         this.method = method;
         this.function = function;
+        scope = function;
     }
 
     static Exception Error(SyntaxNode site, string message) => Compiler.Error(site, message);
@@ -39,7 +41,7 @@ internal sealed partial class FunctionEmitter
     };
 
     static string Representation(ITypeSymbol type) => Wasm(Scalar(type));
-    static bool Aggregate(ITypeSymbol type) => type.IsValueType && type.SpecialType != System_Void && Scalar(type) == None;
+    internal static bool Aggregate(ITypeSymbol type) => type.IsValueType && type.SpecialType != System_Void && Scalar(type) == None;
     static string Get(string name) => $"(local.get {name})";
     static string I32(int n) => $"(i32.const {n})";
     static string Add(string address, int offset) =>
@@ -74,40 +76,38 @@ internal sealed partial class FunctionEmitter
     {
         if (function.Body == null && method.AssociatedSymbol is IPropertySymbol property)
         {
-            var slot = AutoProperty(property);
+            var slot = BackingField(property, property.Type);
             var access = method.MethodKind == MethodKind.PropertySet ? Store(slot, Get("$p0"))
                 : Aggregate(slot.Type) ? Store(new(slot.Type, Get("$dest")), slot.Place) : Read(slot);
+            return $"(func {function.Id} {Signature(method)} {access})";
+        }
+        if (function.Body == null && method.AssociatedSymbol is IEventSymbol ev)
+        {
+            var slot = BackingField(ev, ev.Type);
+            var kind = method.MethodKind == MethodKind.EventAdd ? BinaryOperatorKind.Add : BinaryOperatorKind.Subtract;
+            var access = Store(slot, DelegateOperation(kind, Read(slot), Get("$p0")));
             return $"(func {function.Id} {Signature(method)} {access})";
         }
 
         var code = new StringBuilder();
         bool aggregateResult = Aggregate(method.ReturnType);
-        foreach (var p in method.Parameters)
-        {
-            var parameter = method.OriginalDefinition.Parameters[p.Ordinal];
-            var name = "$p" + p.Ordinal;
-            bool address = p.RefKind != RefKind.None || Aggregate(p.Type);
-            if (address) variables.Add(parameter, new(p.Type, Get(name)));
-            else if (p.Type.IsReferenceType || compiler.NeedsAddress(parameter))
-            {
-                var slot = Allocate(p.Type, temporary: false);
-                variables.Add(parameter, slot);
-                code.AppendLine(Store(slot, Get(name)));
-            }
-            else variables.Add(parameter, new(p.Type, name, Local: true));
-        }
         if (!method.ReturnsVoid && !aggregateResult)
         {
             string wasm = Representation(method.ReturnType);
             locals.Add($"(local $result {wasm})");
         }
 
-        if (function.FieldInitializers is { } initializers) DeclareLocals(initializers.Locals);
-        DeclareLocals(function.Locals);
-        if (method.MethodKind == MethodKind.Constructor)
-            EmitConstructor(code);
-        if (function.Body != null) code.AppendLine(Statement(function.Body));
-        if (!method.ReturnsVoid) code.AppendLine("(unreachable)");
+        if (method.MethodKind == MethodKind.DelegateInvoke && function.Lambda == null)
+            code.AppendLine(InvokeList());
+        else
+        {
+            BindVariables(code);
+            if (function.FieldInitializers is { } initializers) DeclareLocals(initializers.Locals);
+            DeclareLocals(function.Locals);
+            if (method.MethodKind == MethodKind.Constructor) EmitConstructor(code);
+            if (function.Body != null) code.AppendLine(Statement(function.Body));
+            if (!method.ReturnsVoid) code.AppendLine("(unreachable)");
+        }
 
         string push = "", pop = "";
         if (frameSize > 0)
@@ -120,10 +120,10 @@ internal sealed partial class FunctionEmitter
         return $"(func {function.Id} {Signature(method)}\n{string.Join(' ', locals)}\n{push}\n(block $exit\n{code})\n{pop} {result})";
     }
 
-    Slot AutoProperty(IPropertySymbol property)
+    Slot BackingField(ISymbol member, ITypeSymbol type)
     {
-        var address = property.IsStatic ? module.StaticBase(property.ContainingType) : Get("$this");
-        return new(property.Type, Add(address, compiler.Layouts.Offsets[property]));
+        var address = member.IsStatic ? module.StaticBase(member.ContainingType) : Get("$this");
+        return new(type, Add(address, compiler.Layouts.Offsets[member]));
     }
 
     void EmitConstructor(StringBuilder code)
@@ -131,16 +131,21 @@ internal sealed partial class FunctionEmitter
         var target = function.Constructor;
         if (function.FieldInitializers is { } initializers)
         {
+            scope = initializers;
             foreach (var (field, init) in initializers.Fields)
             {
-                var location = new Slot(field.Type, Add(Get("$this"), compiler.Layouts.OffsetOf(field)));
+                var location = new Slot(Compiler.StorageType(field), Add(Get("$this"), compiler.Layouts.OffsetOf(field)));
+                code.Append(EnterLocals(init.Locals));
                 code.AppendLine(Finish(Store(location, Value(init.Value))));
                 code.Append(ClearLocals(init.Locals));
             }
+            scope = function;
         }
         if (target == null) return;
 
         var initializer = function.Initializer;
+        if (initializer?.Parent?.Parent is IConstructorBodyOperation constructor)
+            code.Append(EnterLocals(constructor.Locals));
         var args = initializer != null ? Arguments(initializer.Arguments, code) : target.Parameters.Select(p =>
         {
             var value = p.ExplicitDefaultValue == null ? Default(p.Type) : Constant(Scalar(p.Type), p.ExplicitDefaultValue);

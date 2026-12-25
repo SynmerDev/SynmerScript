@@ -178,6 +178,46 @@ public class LoaderTests : Scripts
     }
 
     [Theory]
+    [InlineData("source", "Undeclared callback dependency")]
+    [InlineData("export", "Missing virtual export")]
+    [InlineData("signature", "Invalid virtual signature")]
+    [InlineData("conflict", "Incompatible delegate target 'tick'")]
+    [InlineData("method", "Incompatible delegate target 'M:C.Tick'")]
+    [InlineData("alias", "Missing virtual export 'other'")]
+    [InlineData("keys", "Invalid dispatch keys")]
+    [InlineData("unknown", "Invalid dispatch key for 'absent'")]
+    [InlineData("mismatch", "Incompatible delegate target 'M:C.Other'")]
+    public void InvalidDelegateCallback(string fault, string reason)
+    {
+        var manifest = JsonNode.Parse(Valid)!;
+        manifest["abi"] = 5;
+        var callback = JsonNode.Parse("""
+            {"method":"M:C.Tick","signature":"(param i32)","function":"tick","source":null}
+            """)!;
+        var callbacks = new JsonArray(callback);
+        manifest["callbacks"] = callbacks;
+        switch (fault)
+        {
+            case "source": callback["source"] = "synmer:Unknown"; break;
+            case "export": callback["function"] = "absent"; break;
+            case "signature": callback["signature"] = "(param i64)"; break;
+            case "conflict":
+            case "method":
+            case "alias":
+                var other = callback.DeepClone();
+                if (fault != "conflict") other["function"] = "other";
+                if (fault != "alias") other["signature"] = "(param i64)";
+                callbacks.Add(other);
+                break;
+            case "keys": manifest["dispatchKeys"] = new JsonArray(); break;
+            case "unknown": manifest["dispatchKeys"] = new JsonObject { ["absent"] = "M:C.Tick" }; break;
+            case "mismatch": manifest["dispatchKeys"] = new JsonObject { ["tick"] = "M:C.Other" }; break;
+        }
+        var wasm = ModuleFile("(func (export \"tick\") (param i32))", manifest.ToJsonString());
+        Assert.Contains(reason, Assert.Throws<InvalidDataException>(() => new Runtime(wasm)).Message);
+    }
+
+    [Theory]
     [InlineData("synmer", "ss_init")]
     [InlineData("synmer", "ss_interface_type")]
     [InlineData("synmer", "ss_interfaces")]

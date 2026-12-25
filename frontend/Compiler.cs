@@ -91,12 +91,13 @@ internal sealed partial class Compiler
             {
                 switch (node)
                 {
-                    case BaseTypeDeclarationSyntax type:
-                        if (type is not (ClassDeclarationSyntax or StructDeclarationSyntax or EnumDeclarationSyntax or InterfaceDeclarationSyntax)
+                    case BaseTypeDeclarationSyntax or DelegateDeclarationSyntax:
+                        var type = (MemberDeclarationSyntax)node;
+                        if (type is not (ClassDeclarationSyntax or StructDeclarationSyntax or EnumDeclarationSyntax or InterfaceDeclarationSyntax or DelegateDeclarationSyntax)
                             || type is TypeDeclarationSyntax { ParameterList: not null }
                             || type.Modifiers.Any(SyntaxKind.PartialKeyword) || type.Modifiers.Any(SyntaxKind.FileKeyword))
-                            throw Error(type, "Expected a single class, struct, enum or interface declaration.");
-                        var symbol = model.GetDeclaredSymbol(type)!;
+                            throw Error(type, "Expected a single class, struct, enum, interface or delegate declaration.");
+                        var symbol = (INamedTypeSymbol)model.GetDeclaredSymbol(type)!;
                         if (symbol.IsRefLikeType || symbol.ContainingType?.IsGenericType == true ||
                             symbol.TypeParameters.Any(p => p.Variance != VarianceKind.None))
                             throw Error(type, "Unsupported ref structs, types nested in generic types or variance.");
@@ -115,7 +116,7 @@ internal sealed partial class Compiler
                     case MethodDeclarationSyntax { TypeParameterList: not null } declaration:
                         HasGenerics = true;
                         var generic = model.GetDeclaredSymbol(declaration)!;
-                        if (WasmModule.Virtual(generic) || !generic.IsStatic && !generic.ExplicitInterfaceImplementations.IsEmpty)
+                        if (HasVirtualSlot(generic) || !generic.IsStatic && !generic.ExplicitInterfaceImplementations.IsEmpty)
                             throw Error(declaration, "Generic virtual and instance interface methods are unsupported.");
                         CheckMethod(generic);
                         break;
@@ -130,15 +131,15 @@ internal sealed partial class Compiler
                     case EqualsValueClauseSyntax value when
                         value.Parent is ParameterSyntax or EnumMemberDeclarationSyntax ||
                         value.Parent is PropertyDeclarationSyntax property && property.Modifiers.Any(SyntaxKind.StaticKeyword) ||
-                        value.Parent is VariableDeclaratorSyntax { Parent.Parent: FieldDeclarationSyntax field } &&
+                        value.Parent is VariableDeclaratorSyntax { Parent.Parent: BaseFieldDeclarationSyntax field } &&
                         (field.Modifiers.Any(SyntaxKind.StaticKeyword) || field.Modifiers.Any(SyntaxKind.ConstKeyword)):
                         constants.Add(((ISymbolInitializerOperation)model.GetOperation(value)!).Value);
                         break;
                     case MemberDeclarationSyntax member when member is not (BaseNamespaceDeclarationSyntax or
-                        FieldDeclarationSyntax or PropertyDeclarationSyntax or IndexerDeclarationSyntax or
+                        BaseFieldDeclarationSyntax or EventDeclarationSyntax or PropertyDeclarationSyntax or IndexerDeclarationSyntax or
                         EnumMemberDeclarationSyntax or MethodDeclarationSyntax or ConstructorDeclarationSyntax or
                         OperatorDeclarationSyntax or ConversionOperatorDeclarationSyntax):
-                    case LocalFunctionStatementSyntax or AnonymousFunctionExpressionSyntax:
+                    case LocalFunctionStatementSyntax:
                         throw Error(node, $"Unsupported declaration or expression '{node.Kind()}'.");
                 }
             }
@@ -148,6 +149,11 @@ internal sealed partial class Compiler
         foreach (var value in constants) Constants.Check(this, value);
         foreach (var type in Types)
         {
+            if (type.DelegateInvokeMethod is { } invoke)
+            {
+                CheckSignature(invoke, type.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax());
+                continue;
+            }
             if (!type.IsValueType)
                 foreach (var contract in type.Interfaces)
                     if (!Layouts.Types.ContainsKey(contract))
@@ -160,14 +166,21 @@ internal sealed partial class Compiler
                     RequireType(constant.Type, Site(constant));
             }
         }
-        foreach (var method in Methods.Keys)
+        foreach (var method in Methods.Keys) CheckSignature(method, Site(method));
+
+        void CheckSignature(IMethodSymbol method, SyntaxNode? site)
         {
-            if (!method.ReturnsVoid) RequireType(method.ReturnType, Site(method));
+            if (method.RefKind != RefKind.None)
+                throw Error(site, "Delegate reference returns are unsupported.");
+            if (method.OverriddenMethod is { } parent)
+                CheckDelegateVariance(method.ReturnType, parent.ReturnType, site);
+            if (!method.ReturnsVoid) RequireType(method.ReturnType, site);
             foreach (var p in method.Parameters)
             {
-                RequireType(p.Type, Site(p), allowView: p.RefKind == RefKind.None);
+                var parameterSite = method.MethodKind == MethodKind.DelegateInvoke ? site : Site(p);
+                RequireType(p.Type, parameterSite, allowView: p.RefKind == RefKind.None);
                 if (p.IsParams || (p.RefKind != RefKind.None && !p.Type.IsValueType))
-                    throw Error(Site(p), "Only synchronous ref/in/out/ref readonly value parameters are supported.");
+                    throw Error(parameterSite, "Only synchronous ref/in/out/ref readonly value parameters are supported.");
             }
         }
     }
@@ -192,7 +205,7 @@ internal sealed partial class Compiler
     static void CheckMethod(IMethodSymbol method)
     {
         if (method.MethodKind is not (MethodKind.Ordinary or MethodKind.ExplicitInterfaceImplementation or
-            MethodKind.Constructor or MethodKind.PropertyGet or MethodKind.PropertySet or
+            MethodKind.Constructor or MethodKind.PropertyGet or MethodKind.PropertySet or MethodKind.EventAdd or MethodKind.EventRemove or
             MethodKind.UserDefinedOperator or MethodKind.Conversion) ||
             method.IsAsync || method.IsExtern ||
             method.IsOverride && method.OverriddenMethod?.ContainingType.SpecialType != SpecialType.None ||
@@ -201,11 +214,17 @@ internal sealed partial class Compiler
             throw Error(Site(method), $"Unsupported method declaration '{method}'.");
     }
 
-    public SemanticModel Model(SyntaxNode site) => models[site.SyntaxTree];
+    SemanticModel Model(SyntaxNode site) => models[site.SyntaxTree];
 
     public static INamedTypeSymbol? BaseClass(INamedTypeSymbol type) =>
         type.TypeKind == TypeKind.Class && type.BaseType?.SpecialType != SpecialType.System_Object
             ? type.BaseType : null;
+
+    // Static interface members bind during specialization. Delegate Invoke
+    // dispatches through its invocation list, independently of class slots.
+    public static bool HasVirtualSlot(IMethodSymbol method) =>
+        !method.IsStatic && method.MethodKind != MethodKind.DelegateInvoke &&
+        (method.IsVirtual || method.IsOverride || method.IsAbstract);
 
     public static bool VisibleToDerivedModule(ISymbol member) => member.DeclaredAccessibility is
         Accessibility.Public or Accessibility.Protected or Accessibility.ProtectedOrInternal;
@@ -217,15 +236,30 @@ internal sealed partial class Compiler
         (SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, span) ||
          SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, readOnlySpan));
 
-    public static void CheckBoxing(ITypeSymbol from, ITypeSymbol to, SyntaxNode site)
+    public bool FrameworkDelegate(INamedTypeSymbol type) => type.TypeKind == TypeKind.Delegate &&
+        type.Name is "Action" or "Func" or "Predicate" or "Comparison" or "Converter" &&
+        SymbolEqualityComparer.Default.Equals(type.ContainingNamespace, MathF!.ContainingNamespace);
+
+    // Delegate nodes carry the exact runtime type used by multicast operations.
+    // Roslyn can bind a conversion without an explicit conversion operation.
+    public void CheckDelegateVariance(ITypeSymbol from, ITypeSymbol to, SyntaxNode? site)
+    {
+        // A type test against an unrelated nominal delegate can simply fail.
+        if (from.TypeKind == TypeKind.Delegate && to.TypeKind == TypeKind.Delegate &&
+            !SymbolEqualityComparer.Default.Equals(from, to) && Compilation.ClassifyConversion(from, to).IsReference)
+            throw Error(site, "Delegate variance conversions are unsupported.");
+    }
+
+    public void CheckStandardConversion(ITypeSymbol from, ITypeSymbol to, SyntaxNode site)
     {
         if (from.IsValueType && to.IsReferenceType)
             throw Error(site, "Struct boxing is unsupported.");
         if (from.IsReferenceType && to.IsValueType)
             throw Error(site, "Struct unboxing is unsupported.");
+        CheckDelegateVariance(from, to, site);
     }
 
-    public void RequireType(ITypeSymbol type, SyntaxNode site, bool allowView = false)
+    public void RequireType(ITypeSymbol type, SyntaxNode? site, bool allowView = false)
     {
         if (Scalar(type) != SpecialType.None && (type.TypeKind != TypeKind.Enum ||
             Layouts.Types.ContainsKey((INamedTypeSymbol)type))) return;
@@ -261,8 +295,9 @@ internal sealed partial class Compiler
         _ => symbol.DeclaringSyntaxReferences[0].GetSyntax()
     };
 
-    public static Exception Error(SyntaxNode site, string message)
+    public static Exception Error(SyntaxNode? site, string message)
     {
+        if (site == null) return new CompileException($"error SS0001: {message}");
         var location = site.GetLocation().GetLineSpan();
         var pos = location.StartLinePosition;
         return new CompileException($"{location.Path}({pos.Line + 1},{pos.Character + 1}): error SS0001: {message}");

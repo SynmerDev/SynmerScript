@@ -42,7 +42,7 @@ internal sealed class ScriptReference
         byte[] image = File.ReadAllBytes(path);
         byte[] bytes = File.ReadAllBytes(path[..^8] + ".json");
         var api = JsonSerializer.Deserialize<ScriptInterface>(bytes, Json);
-        if (api is not { Abi: 2 or 3 or 4, Module.Length: > 0, Types: not null, Statics: not null,
+        if (api is not { Abi: 2 or 3 or 4 or 5, Module.Length: > 0, Types: not null, Statics: not null,
             Dependencies: not null, Links: not null } || api.ReferenceSha256 != Digest(image))
             throw new CompileException($"Mismatched reference assembly or incompatible manifest for '{path}'.");
         string package = path[..^8] + ".sources.json";

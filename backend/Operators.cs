@@ -1,5 +1,4 @@
 using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.Operations;
 using static Microsoft.CodeAnalysis.SpecialType;
 
@@ -60,18 +59,29 @@ partial class FunctionEmitter
 
     string CompoundOperator(ICompoundAssignmentOperation op, Slot slot)
     {
-        // For a built-in operation between user conversions the target type can
-        // differ from the promoted arithmetic type on both sides of the operation.
-        var method = op.OperatorMethod ?? (IMethodSymbol)compiler.Model(op.Syntax).GetSymbolInfo(op.Syntax).Symbol!;
-        var target = binding.Method(method, op.ConstrainedToType);
-        var first = target.Parameters[0];
-        var left = UpdateOperand(op.InConversion, slot, first, op.IsChecked, op.Syntax);
-        if (first.Type.IsReferenceType) left = Protect(first.Type, left);
-        var right = Argument(target.Parameters[1], op.Value);
-        var result = op.OperatorMethod != null
-            ? CallOperator(target, op.Syntax, left, right)
-            : Operation(op.OperatorKind, Scalar(first.Type), left, right, op.IsChecked, op.Syntax);
-        return Converted(op.OutConversion, target.ReturnType, slot.Type, result, op.IsChecked, op.Syntax);
+        if (op.OperatorMethod is { } method)
+        {
+            var target = binding.Method(method, op.ConstrainedToType);
+            var first = target.Parameters[0];
+            var left = UpdateOperand(op.InConversion, slot, first, op.IsChecked, op.Syntax);
+            if (first.Type.IsReferenceType) left = Protect(first.Type, left);
+            var right = Argument(target.Parameters[1], op.Value);
+            var result = CallOperator(target, op.Syntax, left, right);
+            return Converted(op.OutConversion, target.ReturnType, slot.Type, result, op.IsChecked, op.Syntax);
+        }
+
+        if (!op.InConversion.IsUserDefined && !op.OutConversion.IsUserDefined)
+            return BuiltIn(slot.Type, Read(slot));
+
+        var types = compiler.BuiltInCompoundTypes(op);
+        var operand = Closed(types.Operand);
+        var input = Converted(op.InConversion, slot, operand, op.IsChecked, op.Syntax);
+        return Converted(op.OutConversion, Closed(types.Result), slot.Type,
+            BuiltIn(operand, input), op.IsChecked, op.Syntax);
+
+        string BuiltIn(ITypeSymbol type, string left) => type.TypeKind == TypeKind.Delegate
+            ? DelegateOperation(op.OperatorKind, Protect(type, left), Value(op.Value))
+            : NumericCompound(op, Scalar(type), left, Value(op.Value));
     }
 
     // Only an exact in argument can borrow the source. Numeric promotion needs a temporary.

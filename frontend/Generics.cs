@@ -102,7 +102,7 @@ partial class Compiler
         return $"{TypeKey(method.ContainingType)}::{id}<{string.Join(",", method.TypeArguments.Select(TypeKey))}>";
     }
 
-    public string Owner(INamedTypeSymbol type) => type.IsGenericType
+    public string Owner(INamedTypeSymbol type) => type.IsGenericType || FrameworkDelegate(type)
         ? ImportedInstances.TryGetValue(type, out var import) ? import.Owner.Identity.Module : Compilation.AssemblyName!
         : type.ContainingAssembly.Name;
 
@@ -179,17 +179,19 @@ partial class Compiler
             }
             if (item.Symbol is INamedTypeSymbol type)
             {
-                UseBases(type);
+                UseContract(type);
+                if (type.TypeKind == TypeKind.Delegate) continue;
                 foreach (var member in type.GetMembers())
                 {
-                    if (member is IFieldSymbol field)
+                    if (member is IFieldSymbol or IEventSymbol)
                     {
-                        Use(field.Type);
-                        if (HasGenerics && field.IsStatic && FieldInitializer(field) is { } init)
+                        Use(StorageType(member));
+                        if (HasGenerics && member.IsStatic && FieldInitializer(member) is { } init)
                             Scan(init, new Substitution(type));
                     }
                     if (member is not IMethodSymbol m || m.IsGenericMethod || type.TypeKind == TypeKind.Enum ||
-                        m.IsImplicitlyDeclared && (m.MethodKind == MethodKind.StaticConstructor || type.IsValueType))
+                        m.IsImplicitlyDeclared && (m.MethodKind == MethodKind.StaticConstructor ||
+                            type.IsValueType && m.MethodKind == MethodKind.Constructor))
                         continue;
                     // A non-generic base in another module can inherit a closed generic slot.
                     Use(m.OverriddenMethod?.ContainingType);
@@ -212,15 +214,15 @@ partial class Compiler
                         {
                             initializers = InstanceInitializers(owner);
                             initializersByType.Add(owner, initializers);
-                            foreach (var (_, init) in initializers.Fields) Scan(init.Value, binding, initializers.Locals);
+                            foreach (var (_, init) in initializers.Fields) Scan(init.Value, binding, initializers);
                         }
                         function.FieldInitializers = initializers;
                     }
                     if (function.Constructor != null) Call(function.Constructor);
                     if (function.Initializer != null)
-                        foreach (var argument in function.Initializer.Arguments) Scan(argument, binding, function.Locals);
+                        foreach (var argument in function.Initializer.Arguments) Scan(argument, binding, function);
                 }
-                if (function.Body != null) Scan(function.Body, binding, function.Locals);
+                if (function.Body != null) Scan(function.Body, binding, function);
             }
         }
 
@@ -234,13 +236,20 @@ partial class Compiler
         void Argument(ITypeSymbol argument)
         {
             if (Scalar(argument) != SpecialType.None) return;
-            if (argument is not INamedTypeSymbol named || named.IsStatic || !IsScriptSymbol(named))
+            if (argument is not INamedTypeSymbol named || named.IsStatic || !IsScriptSymbol(named) && !FrameworkDelegate(named))
                 throw new CompileException($"Unsupported generic argument '{argument}'.");
             Use(argument);
         }
 
-        void UseBases(INamedTypeSymbol type)
+        // Local and imported types need the same dependencies. Invoke is generated
+        // in the consumer, even when only an implicit delegate conversion uses it.
+        void UseContract(INamedTypeSymbol type)
         {
+            if (type.DelegateInvokeMethod is { } invoke)
+            {
+                UseSignature(invoke);
+                return;
+            }
             // Only reference types need runtime identity for their interfaces.
             if (type.IsValueType) return;
             Use(BaseClass(type));
@@ -249,17 +258,30 @@ partial class Compiler
 
         void Use(ITypeSymbol? symbol)
         {
-            if (symbol is not INamedTypeSymbol { IsGenericType: true } type || !seen.Add(type)) return;
+            if (symbol is not INamedTypeSymbol type || !type.IsGenericType && type.TypeKind != TypeKind.Delegate ||
+                !seen.Add(type)) return;
+            if (FrameworkDelegate(type))
+            {
+                foreach (var argument in type.TypeArguments) Argument(argument);
+                Types.Add(type);
+                return;
+            }
+            if (!type.IsGenericType)
+            {
+                // Local non-generic declarations are already in the initial queue.
+                if (References.ContainsKey(type.ContainingAssembly)) UseContract(type);
+                return;
+            }
             if (IsView(type)) { Use(type.TypeArguments[0]); return; }
             if (!IsScriptSymbol(type)) return;
             foreach (var argument in type.TypeArguments) Argument(argument);
             if (exports.TryGetValue(TypeKey(type), out var import))
             {
                 ImportedInstances.Add(type, import);
-                UseBases(type);
+                UseContract(type);
                 return;
             }
-            if (type.DeclaringSyntaxReferences.IsEmpty)
+            if (type.DeclaringSyntaxReferences.IsEmpty && type.TypeKind != TypeKind.Delegate)
                 throw new CompileException($"Missing generic source or exported instance for '{type}'.");
             Types.Add(type);
             work.Enqueue((type, depth));
@@ -274,6 +296,7 @@ partial class Compiler
         void Call(IMethodSymbol method)
         {
             Use(method.ContainingType);
+            if (method.MethodKind == MethodKind.DelegateInvoke) return;
             if (!method.IsGenericMethod)
             {
                 // Local types enqueue all their non-generic methods. An imported
@@ -298,7 +321,7 @@ partial class Compiler
             else AddMethod(method);
         }
 
-        void Scan(IOperation body, Substitution binding, List<ScriptLocal>? locals = null) =>
-            Analyze(body, binding, locals, useType, useMethod);
+        void Scan(IOperation body, Substitution binding, ScriptScope? scope = null) =>
+            Analyze(body, binding, scope, useType, useMethod);
     }
 }

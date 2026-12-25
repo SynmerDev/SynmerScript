@@ -12,7 +12,7 @@ partial class FunctionEmitter
     {
         var target = binding.Method(op.TargetMethod, op.ConstrainedToType);
         if (SymbolEqualityComparer.Default.Equals(target.ContainingType, compiler.MathF))
-            return MathIntrinsic(op);
+            return $"({module.MathInstruction(target, op.Syntax)} {Value(op.Arguments[0].Value)})";
 
         var setup = new StringBuilder();
         var receiver = CaptureReceiver(target, op.Instance, setup);
@@ -30,7 +30,7 @@ partial class FunctionEmitter
             ? Value(receiver) : StorageAddress(receiver);
         setup.AppendLine($"(local.set {temp} {value})");
         // Dynamic dispatch checks the captured receiver after argument evaluation.
-        return reference && !WasmModule.Virtual(target) && receiver.Syntax is not BaseExpressionSyntax
+        return reference && !Compiler.HasVirtualSlot(target) && receiver.Syntax is not BaseExpressionSyntax
             ? NonNull(Get(temp)) : Get(temp);
     }
 
@@ -90,7 +90,7 @@ partial class FunctionEmitter
         }
         string write;
         if (setter == null)
-            write = Store(AutoProperty(binding.Member(property.Property)), Get(value));
+            write = Store(BackingField(binding.Member(property.Property), type), Get(value));
         else
         {
             // A setter can mutate its by-value parameter. Keep the assignment result separate.
@@ -117,24 +117,6 @@ partial class FunctionEmitter
         (method.MethodKind == MethodKind.Constructor || method.IsInitOnly) &&
         field.Instance is IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance } &&
         SymbolEqualityComparer.Default.Equals(field.Field.ContainingType, method.OriginalDefinition.ContainingType);
-
-    string MathIntrinsic(IInvocationOperation op)
-    {
-        var m = op.TargetMethod;
-        if (m.IsStatic && m.Parameters.Length == 1 && m.ReturnType.SpecialType == System_Single &&
-            m.Parameters[0].Type.SpecialType == System_Single)
-        {
-            string? code = m.Name switch
-            {
-                "Sqrt" => "sqrt", "Abs" => "abs", "Floor" => "floor", "Ceiling" => "ceil",
-                "Truncate" => "trunc", "Round" => "nearest", _ => null
-            };
-            if (code != null) return $"(f32.{code} {Value(op.Arguments[0].Value)})";
-            if (m.Name is "Sin" or "Cos")
-                return $"(call {module.Runtime(m.Name == "Sin" ? "sinf" : "cosf")} {Value(op.Arguments[0].Value)})";
-        }
-        throw Error(op.Syntax, $"Unsupported method '{m}'.");
-    }
 
     string[] Arguments(IReadOnlyList<IArgumentOperation> arguments, StringBuilder setup)
     {
@@ -226,5 +208,24 @@ partial class FunctionEmitter
             setup.AppendLine($"(drop {Assign(init, init.Target, init.Value)})");
         }
         initializerReceiver = outer;
+    }
+}
+
+partial class WasmModule
+{
+    public string MathInstruction(IMethodSymbol method, SyntaxNode site)
+    {
+        if (method.IsStatic && method.Parameters is [{ Type.SpecialType: System_Single }] &&
+            method.ReturnType.SpecialType == System_Single)
+        {
+            string? code = method.Name switch
+            {
+                "Sqrt" => "f32.sqrt", "Abs" => "f32.abs", "Floor" => "f32.floor", "Ceiling" => "f32.ceil",
+                "Truncate" => "f32.trunc", "Round" => "f32.nearest",
+                "Sin" => $"call {Runtime("sinf")}", "Cos" => $"call {Runtime("cosf")}", _ => null
+            };
+            if (code != null) return code;
+        }
+        throw Compiler.Error(site, $"Unsupported method '{method}'.");
     }
 }

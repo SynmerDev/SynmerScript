@@ -19,7 +19,7 @@ internal sealed class ScriptModule
         var raw = ReadManifest(wasm);
         Manifest = JsonSerializer.Deserialize<JsonElement>(raw);
         Name = Manifest.GetProperty("module").GetString()!;
-        if (Manifest.GetProperty("abi").GetInt32() is not (2 or 3 or 4) || string.IsNullOrEmpty(Name))
+        if (Manifest.GetProperty("abi").GetInt32() is not (2 or 3 or 4 or 5) || string.IsNullOrEmpty(Name))
             throw new InvalidDataException($"Invalid module name or unsupported ABI in {script.Name}.");
         digest = Convert.ToHexString(SHA256.HashData(raw)).ToLowerInvariant();
     }

@@ -77,6 +77,7 @@ partial class FunctionEmitter
         // Value already validated the input, including Span and ReadOnlySpan.
         bool sameType = SymbolEqualityComparer.Default.Equals(input, type);
         if (variable == null && !sameType) compiler.RequireType(type, site);
+        compiler.CheckDelegateVariance(input, type, site);
         var match = I32(1);
         if (input.IsReferenceType && type.IsReferenceType)
         {
@@ -117,6 +118,7 @@ partial class FunctionEmitter
         var code = new StringBuilder($"(block {exit} (local.set {key} {Value(selection.Value)})");
         foreach (var arm in selection.Arms)
         {
+            code.Append(EnterLocals(arm.Locals));
             var test = Match(input, Get(key), arm.Pattern, arm.Guard);
             var value = Value(arm.Value, destination);
             var write = destination == null ? $"(local.set {result} {value})" : value;

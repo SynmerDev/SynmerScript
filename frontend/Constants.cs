@@ -13,11 +13,12 @@ internal static class Constants
 
         void CheckType(ITypeSymbol type, SyntaxNode site, IFieldSymbol? constant = null)
         {
-            // Declaration initializers can refer to open types before any layout exists.
-            if (binding == null && type is INamedTypeSymbol { IsGenericType: true } generic &&
-                compiler.IsScriptSymbol(generic))
+            // Declaration constants are checked before their type arguments are bound.
+            // Only closed uses have layouts, including for framework delegates.
+            if (binding == null && type is INamedTypeSymbol named &&
+                (named.IsGenericType && compiler.IsScriptSymbol(named) || compiler.FrameworkDelegate(named)))
             {
-                foreach (var argument in generic.TypeArguments)
+                foreach (var argument in named.TypeArguments)
                     if (argument is not ITypeParameterSymbol) CheckType(argument, site);
                 return;
             }
@@ -45,6 +46,9 @@ internal static class Constants
 
             switch (op)
             {
+                case IConversionOperation { Operand.Type: { } from, Type: { } to }:
+                    compiler.CheckDelegateVariance(Closed(from), Closed(to), op.Syntax);
+                    break;
                 case ISizeOfOperation size when Compiler.Scalar(size.TypeOperand) != SpecialType.None:
                     break;
                 case IFieldReferenceOperation field:

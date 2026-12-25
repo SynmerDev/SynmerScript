@@ -225,18 +225,21 @@ void ss_start(void) {
     rt.phase = RUNNING;
 }
 
-EXPORT(ss_push)
-uint32_t ss_push(uint32_t bytes, uint32_t count, uint32_t offsets) {
+static void *push_frame(uint32_t bytes, RootMap refs) {
     require(rt.phase == RUNNING);
     uint32_t start = rt.top ? (uint32_t)(rt.top + 1) + rt.top->size : rt.stack_base;
     uint32_t end = aligned((uint64_t)start + sizeof(Frame) + bytes);
     require(end <= rt.stack_limit);
     Frame *frame = (Frame *)start;
-    RootMap refs = root_map(bytes, count, offsets, rt.heap_base);
     *frame = (Frame){rt.top, end - start - sizeof(Frame), refs};
     __builtin_memset(frame + 1, 0, frame->size);
     rt.top = frame;
-    return (uint32_t)(frame + 1);
+    return frame + 1;
+}
+
+EXPORT(ss_push)
+uint32_t ss_push(uint32_t bytes, uint32_t count, uint32_t offsets) {
+    return (uint32_t)push_frame(bytes, root_map(bytes, count, offsets, rt.heap_base));
 }
 
 EXPORT(ss_pop)
@@ -400,4 +403,176 @@ uint32_t ss_alloc(uint32_t id) {
     block->type_id = id;
     __builtin_memset(block + 1, 0, type->size);
     return (uint32_t)(block + 1);
+}
+
+typedef struct Delegate {
+    uint32_t target;
+    uint32_t function;
+    struct Delegate *next;
+} Delegate;
+
+static uint32_t delegate_type(const Delegate *node) {
+    return ((const Block *)node)[-1].type_id;
+}
+
+static int same_handler(const Delegate *a, const Delegate *b) {
+    return a->target == b->target && a->function == b->function;
+}
+
+EXPORT(ss_delegate_equal)
+int ss_delegate_equal(const Delegate *a, const Delegate *b) {
+    while (a != b) {
+        if (!a || !b || !same_handler(a, b))
+            return 0;
+        a = a->next;
+        b = b->next;
+    }
+    return 1;
+}
+
+// Both input lists are rooted by the caller. Protect the new prefix across
+// allocations and share the immutable suffix with any in-flight invocation.
+static Delegate *copy_prefix(Delegate *first, Delegate *end, Delegate *suffix) {
+    if (first == end)
+        return suffix;
+    uint32_t type = delegate_type(first);
+    const uint32_t offset = 0;
+    Delegate **head = push_frame(sizeof(Delegate *), (RootMap){1, &offset});
+    Delegate **tail = head;
+    for (Delegate *node = first; node != end; node = node->next) {
+        Delegate *copy = (Delegate *)ss_alloc(type);
+        copy->target = node->target;
+        copy->function = node->function;
+        *tail = copy;
+        tail = &copy->next;
+    }
+    *tail = suffix;
+    Delegate *result = *head;
+    ss_pop((uint32_t)head);
+    return result;
+}
+
+EXPORT(ss_delegate_combine)
+Delegate *ss_delegate_combine(Delegate *a, Delegate *b) {
+    if (!a || !b)
+        return a ? a : b;
+    require(delegate_type(a) == delegate_type(b));
+    return copy_prefix(a, 0, b);
+}
+
+typedef struct {
+    Delegate *right;
+    uint32_t left_size, period;
+} Factor;
+
+// Two-Way string matching needs the maximal suffix in both orders. Only
+// equality matters to delegates, so any total order on handler pairs works.
+static Factor maximal_suffix(Delegate *pattern, int reverse) {
+    Factor best = {pattern, 0, 1};
+    Delegate *candidate = pattern->next;
+    Delegate *x = pattern, *y = candidate;
+    uint32_t start = 1, matched = 0;
+    while (y) {
+        if (same_handler(x, y)) {
+            y = y->next;
+            if (++matched < best.period) {
+                x = x->next;
+                continue;
+            }
+            start += matched;
+            candidate = y;
+        } else {
+            int less = x->target != y->target ? x->target < y->target : x->function < y->function;
+            if (less != reverse) {
+                best = (Factor){candidate, start, 1};
+                candidate = candidate->next;
+                ++start;
+            } else {
+                start += matched + 1;
+                candidate = y->next;
+                best.period = start - best.left_size;
+            }
+        }
+        matched = 0;
+        x = best.right;
+        y = candidate;
+    }
+    return best;
+}
+
+static Delegate *advance(Delegate *node, uint32_t count) {
+    while (node && count--)
+        node = node->next;
+    return node;
+}
+
+static int same_prefix(Delegate *a, Delegate *b, uint32_t count) {
+    while (count--) {
+        if (!same_handler(a, b))
+            return 0;
+        a = a->next;
+        b = b->next;
+    }
+    return 1;
+}
+
+EXPORT(ss_delegate_remove)
+Delegate *ss_delegate_remove(Delegate *a, Delegate *b) {
+    if (!a || !b)
+        return a;
+    require(delegate_type(a) == delegate_type(b));
+    if (a == b)
+        return 0;
+    if (!b->next) {
+        Delegate *last = 0;
+        for (Delegate *node = a; node; node = node->next)
+            if (same_handler(node, b))
+                last = node;
+        return last ? copy_prefix(a, last, last->next) : a;
+    }
+
+    // The later maximal suffix gives a critical cut. Compare the right part
+    // first. A full right match permits a shift at least as long as the left
+    // part, so even checking the left part forwards takes linear total time.
+    Factor f = maximal_suffix(b, 0), other = maximal_suffix(b, 1);
+    if (other.left_size > f.left_size)
+        f = other;
+    uint32_t right_size = 0;
+    for (Delegate *node = f.right; node; node = node->next)
+        ++right_size;
+    uint32_t shift = f.period, skip = 0;
+    if (same_prefix(b, advance(b, shift), f.left_size))
+        skip = right_size - shift;
+    else
+        shift = f.left_size > right_size ? f.left_size : right_size + 1;
+
+    Delegate *overlap = advance(f.right, skip);
+    Delegate *last = 0, *suffix = 0;
+    Delegate *start = a, *right = advance(a, f.left_size), *resume = 0;
+    while (right) {
+        Delegate *x = resume ? resume : right;
+        Delegate *y = resume ? overlap : f.right;
+        uint32_t step = resume ? skip + 1 : 1;
+        while (x && y && same_handler(x, y)) {
+            x = x->next;
+            y = y->next;
+            ++step;
+        }
+        if (!y) {
+            if (resume || same_prefix(start, b, f.left_size)) {
+                last = start;
+                suffix = x;
+            }
+            // A periodic match already covers the left part and 'skip'
+            // handlers of the next right part, even if the left check failed.
+            resume = skip ? x : 0;
+            step = shift;
+        } else
+            resume = 0;
+        if (!x)
+            break;
+        start = advance(start, step);
+        right = advance(right, step);
+    }
+    return last ? copy_prefix(a, last, suffix) : a;
 }

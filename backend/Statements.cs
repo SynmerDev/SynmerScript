@@ -18,7 +18,7 @@ internal sealed partial class FunctionEmitter
         switch (op)
         {
             case IBlockOperation block:
-                var body = Statements(block.Operations);
+                var body = EnterLocals(block.Locals) + Statements(block.Operations);
                 return block.Parent is IMethodBodyBaseOperation ? body : body + ClearLocals(block.Locals);
             case IVariableDeclarationGroupOperation group:
                 return Statements(group.Declarations);
@@ -50,7 +50,7 @@ internal sealed partial class FunctionEmitter
             case IWhileLoopOperation loop:
                 return Loop(loop, Condition(Value(loop.Condition!)), postTest: !loop.ConditionIsTop);
             case IForLoopOperation loop:
-                var before = Statements(loop.Before);
+                var before = EnterLocals(loop.Locals) + Statements(loop.Before);
                 var condition = loop.Condition == null ? null : Condition(Value(loop.Condition));
                 return before + "\n" + Loop(loop, condition, step: Statements(loop.AtLoopBottom));
             case IForEachLoopOperation loop:
@@ -73,7 +73,7 @@ internal sealed partial class FunctionEmitter
         foreach (var local in locals)
         {
             if (local.IsConst) continue;
-            var slot = variables[local];
+            var slot = cellRoots.TryGetValue(local, out var root) ? root : variables[local];
             if (slot.Local) continue;
             foreach (int offset in RootOffsets(slot.Type))
                 code.Append($" (i32.store offset={offset} {slot.Place} (i32.const 0))");
@@ -106,12 +106,17 @@ internal sealed partial class FunctionEmitter
         // Continue exits the body so for increments and do/while tests still run.
         string check = condition == null ? "" : $"(br_if {exit} (i32.eqz {condition}))";
         string body = Statement(loop.Body);
-        string iterationEnd = ClearLocals(loop is IForLoopOperation f ? f.ConditionLocals : loop.Locals);
+        var locals = loop is IForLoopOperation f ? f.ConditionLocals : loop.Locals;
+        // Condition variables need storage during the test. A foreach iteration
+        // variable comes into scope only after the bounds check succeeds.
+        string enter = EnterLocals(locals);
+        string test = postTest ? "" : check;
+        string iterationEnd = ClearLocals(locals);
         string loopEnd = loop is IForLoopOperation ? ClearLocals(loop.Locals) : "";
         return $"""
             (block {exit}
               (loop {head}
-                {(postTest ? "" : check)}
+                {(loop is IForEachLoopOperation ? test + enter : enter + test)}
                 {item}
                 (block {next} {body})
                 {step}
@@ -174,9 +179,11 @@ internal sealed partial class FunctionEmitter
         var input = Closed(selection.Value.Type!);
         string key = Temp(Representation(input));
         string label = "$case" + targets.Count + "_";
-        string exit = label + "end", fallback = exit;
+        string exit = label + "end";
+        int fallback = -1;
         targets.Add(selection.ExitLabel, (selection, exit));
         var code = new StringBuilder($"(block {exit}\n");
+        code.Append(EnterLocals(selection.Locals));
         code.AppendLine($"(local.set {key} {Value(selection.Value)})");
         // A guard may allocate or replace the original reference before another case tests it.
         string release = DetachCleanup();
@@ -186,11 +193,14 @@ internal sealed partial class FunctionEmitter
             code.AppendLine($"(block {label}{i}");
         for (int i = 0; i < selection.Cases.Length; ++i)
         {
-            foreach (var clause in selection.Cases[i].Clauses)
+            // A section owns its locals across all labels, including their guards.
+            var section = selection.Cases[i];
+            code.Append(EnterLocals(section.Locals));
+            foreach (var clause in section.Clauses)
             {
                 if (clause is IDefaultCaseClauseOperation)
                 {
-                    fallback = label + i;
+                    fallback = i;
                     continue;
                 }
                 var test = clause switch
@@ -200,16 +210,20 @@ internal sealed partial class FunctionEmitter
                     _ => throw Error(clause.Syntax, "Unsupported switch label.")
                 };
                 code.AppendLine($"(br_if {label}{i} {Condition(test)})");
-                code.Append(ClearLocals(selection.Cases[i].Locals));
             }
+            // A default section can still win after all later guards fail.
+            if (i != fallback) code.Append(ClearLocals(section.Locals));
         }
-        if (fallback == exit) code.Append(release);
-        code.AppendLine($"(br {fallback})");
-        foreach (var section in selection.Cases)
+        if (fallback < 0) code.Append(release).AppendLine($"(br {exit})");
+        else code.AppendLine($"(br {label}{fallback})");
+        for (int i = 0; i < selection.Cases.Length; ++i)
         {
+            var section = selection.Cases[i];
             code.AppendLine(")");
             code.Append(release);
             code.AppendLine(Statements(section.Body));
+            // Only later sections bypass the pending default after entering it.
+            if (i == fallback) release += ClearLocals(section.Locals);
         }
         return code.Append(')').Append(ClearLocals(selection.Locals)).ToString();
     }

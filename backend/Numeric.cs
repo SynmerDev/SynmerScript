@@ -137,9 +137,8 @@ internal sealed partial class FunctionEmitter
         return Operation(kind, target, value, Constant(target, 1), op.IsChecked, op.Syntax);
     }
 
-    string Compound(ICompoundAssignmentOperation op, string left, string right)
+    string NumericCompound(ICompoundAssignmentOperation op, SpecialType target, string left, string right)
     {
-        var target = Scalar(Closed(op.Target.Type!));
         var checkResult = op.IsChecked;
         // IsChecked describes the shift itself. Its implicit narrowing on writeback
         // still observes the enclosing checked/unchecked context.

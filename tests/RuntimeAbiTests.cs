@@ -34,6 +34,53 @@ public class RuntimeAbiTests : IDisposable
     }
 
     [Fact]
+    public void DelegateListSharing()
+    {
+        Init();
+        int offsets = Reserve(8);
+        memory.WriteInt32(offsets, 0);
+        memory.WriteInt32(offsets + 4, 8);
+        Call("ss_type", 1, 12, 2, offsets, 0, 0);
+        Call("ss_start");
+        int Handler(int index)
+        {
+            int node = Alloc();
+            memory.WriteInt32(node + 4, index);
+            Root(node);
+            return node;
+        }
+        int a = Handler(1), b = Handler(2), c = Handler(3);
+        int bc = (int)Call("ss_delegate_combine", b, c)!;
+        long list = Root(bc);
+        int abc = (int)Call("ss_delegate_combine", a, bc)!;
+        Call("ss_root_set", list, abc);
+        Call("ss_collect");
+        Assert.Equal(bc, memory.ReadInt32(abc + 8));
+        Assert.Equal(bc, Call("ss_delegate_remove", abc, a));
+        Assert.Equal(bc, Call("ss_delegate_remove", bc, a));
+        Assert.Equal(0, Call("ss_delegate_remove", abc, abc));
+        int ac = (int)Call("ss_delegate_remove", abc, b)!;
+        Assert.NotEqual(abc, ac);
+        Assert.Equal(c, memory.ReadInt32(ac + 8));
+        Assert.Equal(bc, memory.ReadInt32(abc + 8));
+    }
+
+    [Theory]
+    [InlineData("ss_delegate_combine")]
+    [InlineData("ss_delegate_remove")]
+    public void DelegateTypeMismatch(string operation)
+    {
+        Init(types: 2);
+        Type(1, 12);
+        Type(2, 12);
+        Call("ss_start");
+        int a = Alloc(1), b = Alloc(2);
+        Root(a);
+        Root(b);
+        Assert.Throws<TrapException>(() => Call(operation, a, b));
+    }
+
+    [Fact]
     public void ClassChainAndTableOffsets()
     {
         Init(types: 3);

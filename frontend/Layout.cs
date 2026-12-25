@@ -18,6 +18,8 @@ internal sealed class Layouts
     static readonly TypeLayout Word = new(4, 4, [], []);
     static readonly TypeLayout DoubleWord = new(8, 8, [], []);
     static readonly TypeLayout Reference = new(4, 4, [0], []);
+    // A delegate node holds a target reference, a function table index and the next node.
+    static readonly TypeLayout Delegate = new(12, 4, [0, 8], []);
     public static readonly SymbolDisplayFormat FullName = new(
         typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
         genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters);
@@ -54,28 +56,28 @@ internal sealed class Layouts
             ImportedTypes.Add(type, definition);
             Types.Add(type, definition.Layout);
             var fields = definition.Layout.Fields.ToDictionary(field => field.Name);
-            foreach (var field in type.GetMembers().OfType<IFieldSymbol>())
+            foreach (var field in StorageFields(type))
             {
-                if (field.IsConst || !VisibleToDerivedModule(field) && type.DeclaringSyntaxReferences.IsEmpty) continue;
+                if (!VisibleToDerivedModule(field) && type.DeclaringSyntaxReferences.IsEmpty) continue;
                 var slot = field.IsStatic ? staticsByName.GetValueOrDefault(definition.Name + "." + field.Name)
                     : fields.GetValueOrDefault(field.Name);
-                if (slot == null || field.Type.ToDisplayString(FullName) != slot.Type)
+                if (slot == null || StorageType(field).ToDisplayString(FullName) != slot.Type)
                     throw new CompileException($"Layout mismatch for '{field}'.");
-                Offsets.Add(field.AssociatedSymbol ?? field, slot.Offset);
+                Offsets.Add(Key(field), slot.Offset);
             }
         }
 
-        var instances = new Dictionary<INamedTypeSymbol, List<IFieldSymbol>>(SymbolEqualityComparer.Default);
-        var statics = new List<IFieldSymbol>();
-        var genericFields = new Dictionary<INamedTypeSymbol, List<IFieldSymbol>>(SymbolEqualityComparer.Default);
+        var instances = new Dictionary<INamedTypeSymbol, List<ISymbol>>(SymbolEqualityComparer.Default);
+        var statics = new List<ISymbol>();
+        var genericFields = new Dictionary<INamedTypeSymbol, List<ISymbol>>(SymbolEqualityComparer.Default);
         foreach (var type in compiler.Types)
         {
-            var shared = type.IsGenericType ? new List<IFieldSymbol>() : statics;
-            var fields = new List<IFieldSymbol>();
+            var shared = type.IsGenericType ? new List<ISymbol>() : statics;
+            var fields = new List<ISymbol>();
             instances.Add(type, fields);
             if (type.TypeKind == TypeKind.Enum) continue;
-            foreach (var field in type.GetMembers().OfType<IFieldSymbol>())
-                if (!field.IsConst) (field.IsStatic ? shared : fields).Add(field);
+            foreach (var field in StorageFields(type))
+                (field.IsStatic ? shared : fields).Add(field);
             if (type.IsGenericType && shared.Count > 0) genericFields.Add(type, shared);
         }
 
@@ -108,6 +110,7 @@ internal sealed class Layouts
             {
                 TypeKind.Enum => Primitive(Scalar(type))!,
                 TypeKind.Interface => Reference,
+                TypeKind.Delegate => Delegate,
                 _ => Arrange(instances[type], isStatic: false, prefix)
             };
             foreach (var attribute in type.GetAttributes())
@@ -129,7 +132,7 @@ internal sealed class Layouts
             return layout;
         }
 
-        TypeLayout Arrange(List<IFieldSymbol> fields, bool isStatic, TypeLayout? prefix = null)
+        TypeLayout Arrange(List<ISymbol> fields, bool isStatic, TypeLayout? prefix = null)
         {
             // A base reference points at the same payload. Hidden fields retain distinct declaring symbols.
             int end = prefix?.Size ?? 0, alignment = prefix?.Alignment ?? 1;
@@ -137,12 +140,13 @@ internal sealed class Layouts
             var references = prefix == null ? [] : new List<int>(prefix.References);
             foreach (var field in fields)
             {
-                var slot = Primitive(field.Type.SpecialType);
+                var type = StorageType(field);
+                var slot = Primitive(type.SpecialType);
                 if (slot is null)
                 {
-                    if (field.Type is not INamedTypeSymbol named ||
+                    if (type is not INamedTypeSymbol named ||
                         (!instances.ContainsKey(named) && !Types.ContainsKey(named)))
-                        throw Error(Site(field), $"Unsupported field type '{field.Type}'.");
+                        throw Error(Site(field), $"Unsupported field type '{type}'.");
                     // Only by-value edges expand a definition. Roslyn rejects cycles along these edges.
                     slot = named.IsReferenceType ? Reference : Define(named);
                 }
@@ -150,10 +154,10 @@ internal sealed class Layouts
                 int offset = Align(end, slot.Alignment);
                 if (slot.Size > MaxSize - offset)
                     throw Error(Site(field), "Field storage exceeds the 16 MiB layout limit.");
-                Offsets.Add(field.AssociatedSymbol ?? field, offset);
+                Offsets.Add(Key(field), offset);
                 string name = isStatic ? field.ContainingType.ToDisplayString(FullName) + "." + field.Name : field.Name;
-                metadata.Add(new FieldLayout(field.Type.ToDisplayString(FullName), name, offset,
-                    field.Type.SpecialType == SpecialType.None ? field.Type.ContainingAssembly.Name : null));
+                metadata.Add(new FieldLayout(type.ToDisplayString(FullName), name, offset,
+                    type.SpecialType == SpecialType.None ? type.ContainingAssembly.Name : null));
                 foreach (int reference in slot.References)
                     references.Add(offset + reference);
                 alignment = Math.Max(alignment, slot.Alignment);
@@ -164,7 +168,8 @@ internal sealed class Layouts
         }
     }
 
-    public int OffsetOf(IFieldSymbol field) => Offsets[field.AssociatedSymbol ?? field];
+    static ISymbol Key(ISymbol field) => (field as IFieldSymbol)?.AssociatedSymbol ?? field;
+    public int OffsetOf(ISymbol field) => Offsets[Key(field)];
     public int SizeOf(ITypeSymbol type) => Storage(type).Size;
     public int AlignmentOf(ITypeSymbol type) => Storage(type).Alignment;
     public IReadOnlyList<int> ReferencesOf(ITypeSymbol type) => Storage(type).References;
@@ -183,7 +188,7 @@ internal sealed class Layouts
 
     static int Align(int value, int alignment) => (value + alignment - 1) & -alignment;
 
-    void Initialize(List<IFieldSymbol> fields, Compiler compiler, byte[] bytes)
+    void Initialize(List<ISymbol> fields, Compiler compiler, byte[] bytes)
     {
         foreach (var field in fields)
         {
@@ -201,9 +206,10 @@ internal sealed class Layouts
                 {
                     if (operand.Type == null) continue;
                     var from = new Substitution(field.ContainingType).Type(operand.Type);
-                    if (SymbolEqualityComparer.Default.Equals(from, field.Type) ||
-                        from.IsReferenceType && field.Type.IsReferenceType) continue;
-                    CheckBoxing(from, field.Type, initializer);
+                    var type = StorageType(field);
+                    compiler.CheckStandardConversion(from, type, initializer);
+                    if (SymbolEqualityComparer.Default.Equals(from, type) ||
+                        from.IsReferenceType && type.IsReferenceType) continue;
                 }
                 throw Error(initializer, "Static fields require a constant initializer or default.");
             }

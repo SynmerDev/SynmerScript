@@ -8,17 +8,22 @@ namespace SynmerScript;
 
 internal readonly record struct ScriptLocal(ILocalSymbol Symbol, ITypeSymbol Type, SyntaxNode Site);
 
-internal sealed record ScriptMethod(string Id, Substitution Binding, IBlockOperation? Body,
-    IMethodSymbol? Constructor, IInvocationOperation? Initializer)
+internal abstract record ScriptScope
 {
     public List<ScriptLocal> Locals { get; } = [];
+    public Dictionary<IAnonymousFunctionOperation, ScriptMethod> Lambdas { get; } = [];
+}
+
+internal sealed record ScriptMethod(string Id, Substitution Binding, IBlockOperation? Body,
+    IMethodSymbol? Constructor, IInvocationOperation? Initializer, IMethodSymbol? Lambda = null) : ScriptScope
+{
+    public HashSet<ISymbol> Captures { get; } = new(SymbolEqualityComparer.Default);
     public FieldInitializers? FieldInitializers { get; set; }
 }
 
-internal sealed class FieldInitializers
+internal sealed record FieldInitializers : ScriptScope
 {
-    public List<(IFieldSymbol, ISymbolInitializerOperation)> Fields { get; } = [];
-    public List<ScriptLocal> Locals { get; } = [];
+    public List<(ISymbol, ISymbolInitializerOperation)> Fields { get; } = [];
 }
 
 partial class Compiler
@@ -67,11 +72,15 @@ partial class Compiler
     // These are properties of the open body. Specialization changes types and
     // dispatch targets, but preserves the selected overloads and parameter modes.
     readonly HashSet<ISymbol> addressTaken = new(SymbolEqualityComparer.Default);
+    readonly HashSet<ISymbol> captured = new(SymbolEqualityComparer.Default);
+    int lambdaCount;
     readonly Dictionary<SyntaxNode, (ITypeSymbol, CommonConversion)> iterations = [];
     readonly Dictionary<SyntaxNode, (IMethodSymbol, CommonConversion)> truthOperators = [];
+    readonly Dictionary<SyntaxNode, (ITypeSymbol, ITypeSymbol)> compoundTypes = [];
     readonly Dictionary<SyntaxNode, (ITypeSymbol, CommonConversion, CommonConversion)> increments = [];
 
     public bool NeedsAddress(ISymbol variable) => addressTaken.Contains(variable);
+    public bool Captured(ISymbol variable) => captured.Contains(variable);
 
     void Borrow(IParameterSymbol? parameter, IOperation operand)
     {
@@ -81,7 +90,15 @@ partial class Compiler
         if (operand is IParameterReferenceOperation param) addressTaken.Add(param.Parameter);
     }
 
-    public ISymbolInitializerOperation? FieldInitializer(IFieldSymbol field)
+    // Roslyn exposes the storage of a field-like event through the event symbol.
+    public static IEnumerable<ISymbol> StorageFields(INamedTypeSymbol type) =>
+        type.GetMembers().Where(member => member is IFieldSymbol { IsConst: false } or
+            IEventSymbol { IsAbstract: false, AddMethod.IsImplicitlyDeclared: true });
+
+    public static ITypeSymbol StorageType(ISymbol field) =>
+        field is IFieldSymbol f ? f.Type : ((IEventSymbol)field).Type;
+
+    public ISymbolInitializerOperation? FieldInitializer(ISymbol field)
     {
         var initializer = Site(field) switch
         {
@@ -97,15 +114,36 @@ partial class Compiler
     FieldInitializers InstanceInitializers(INamedTypeSymbol type)
     {
         var result = new FieldInitializers();
-        foreach (var field in type.GetMembers().OfType<IFieldSymbol>())
+        foreach (var field in StorageFields(type))
             if (!field.IsStatic && FieldInitializer(field) is { } initializer)
                 result.Fields.Add((field, initializer));
         return result;
     }
 
-    void Analyze(IOperation body, Substitution binding, List<ScriptLocal>? locals,
+    // An anonymous function has its own parameters, locals and return path.
+    static IEnumerable<IOperation> ScopeOperations(IOperation body)
+    {
+        var pending = new Stack<IOperation>();
+        pending.Push(body);
+        while (pending.TryPop(out var op))
+        {
+            yield return op;
+            if (op is IAnonymousFunctionOperation) continue;
+            foreach (var child in op.ChildOperations.Reverse()) pending.Push(child);
+        }
+    }
+
+    void Analyze(IOperation body, Substitution binding, ScriptScope? scope,
         Action<ITypeSymbol?> use, Action<IMethodSymbol> call)
     {
+        void Capture(ISymbol variable)
+        {
+            if (scope is not ScriptMethod { Lambda: { } lambda } function ||
+                SymbolEqualityComparer.Default.Equals(lambda, variable.ContainingSymbol)) return;
+            function.Captures.Add(variable);
+            if (variable is not INamedTypeSymbol) captured.Add(variable);
+        }
+
         void Operator(IMethodSymbol method, ITypeSymbol? constrainedTo, IOperation? left = null, IOperation? right = null)
         {
             call(binding.Method(method, constrainedTo));
@@ -126,7 +164,7 @@ partial class Compiler
         }
 
         ITypeSymbol? patternInput = null;
-        foreach (var op in body.DescendantsAndSelf())
+        foreach (var op in ScopeOperations(body))
         {
             // Declarations belong to the source scope even when specialization
             // eliminates the expression that would have assigned their value.
@@ -142,7 +180,7 @@ partial class Compiler
             {
                 var type = binding.Type(local.Type);
                 use(type);
-                if (!local.IsConst) locals?.Add(new(local, type, op.Syntax));
+                if (!local.IsConst) scope?.Locals.Add(new(local, type, op.Syntax));
                 continue;
             }
             if (op.Type != null) use(binding.Type(op.Type));
@@ -152,6 +190,32 @@ partial class Compiler
                 patternInput = root.InputType;
             switch (op)
             {
+                case IAnonymousFunctionOperation lambda:
+                    if (lambda.Symbol.IsAsync || lambda.Symbol.RefKind != RefKind.None)
+                        throw Error(op.Syntax, "Async and ref-returning anonymous functions are unsupported.");
+                    if (scope == null) break;
+                    var nested = new ScriptMethod("$lambda" + lambdaCount++, binding, lambda.Body, null, null, lambda.Symbol);
+                    scope.Lambdas.Add(lambda, nested);
+                    Analyze(lambda.Body, binding, nested, use, call);
+                    // A nested closure can outlive every intermediate invocation.
+                    foreach (var variable in nested.Captures) Capture(variable);
+                    break;
+                case ILocalReferenceOperation { Local.IsConst: false } reference:
+                    Capture(reference.Local);
+                    break;
+                case IParameterReferenceOperation parameter:
+                    Capture(parameter.Parameter);
+                    break;
+                case IInstanceReferenceOperation { ReferenceKind: InstanceReferenceKind.ContainingTypeInstance }
+                    when scope is ScriptMethod { Lambda: { } owner }:
+                    Capture(owner.ContainingType);
+                    break;
+                case IMethodReferenceOperation target:
+                    call(binding.Method(target.Method, target.ConstrainedToType));
+                    break;
+                case IEventAssignmentOperation { EventReference: IEventReferenceOperation ev } assignment:
+                    call(binding.Method((assignment.Adds ? ev.Event.AddMethod : ev.Event.RemoveMethod)!, ev.ConstrainedToType));
+                    break;
                 case IArgumentOperation arg: Borrow(arg.Parameter, arg.Value); break;
                 case IInvocationOperation invocation:
                     call(binding.Method(invocation.TargetMethod, invocation.ConstrainedToType));
@@ -233,6 +297,15 @@ partial class Compiler
                 return truthOperators[op.Syntax] = (candidate, conversion.ToCommonConversion());
         }
         throw Error(op.Syntax, $"Missing truth operator '{name}' for '{method.Parameters[0].Type}'.");
+    }
+
+    public (ITypeSymbol Operand, ITypeSymbol Result) BuiltInCompoundTypes(ICompoundAssignmentOperation op)
+    {
+        // Roslyn synthesizes a signature for the operation between user conversions.
+        // Only its types need specialization. The operator has no declaring member.
+        if (compoundTypes.TryGetValue(op.Syntax, out var known)) return known;
+        var signature = (IMethodSymbol)Model(op.Syntax).GetSymbolInfo(op.Syntax).Symbol!;
+        return compoundTypes[op.Syntax] = (signature.Parameters[0].Type, signature.ReturnType);
     }
 
     public (ITypeSymbol Operand, CommonConversion Read, CommonConversion Write) IncrementConversions(IIncrementOrDecrementOperation op)

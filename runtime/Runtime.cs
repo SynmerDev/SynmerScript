@@ -113,7 +113,7 @@ public sealed class Runtime : IDisposable
                 item.Symbols.Add($"type_{id}", source.Module.Symbols[$"type_{source.Id}"]);
                 if (source.Module.Symbols.TryGetValue($"generic_static_{source.Id}", out var shared))
                     item.Symbols.Add($"generic_static_{id}", shared);
-                tables.Alias(item, id, source.Module, source.Id);
+                tables.Alias(item, id, source);
                 continue;
             }
             item.Symbols.Add($"type_{id}", Constant(++globalId));
@@ -169,7 +169,8 @@ public sealed class Runtime : IDisposable
 
     void Link(List<ScriptModule> ordered, VirtualTables tables)
     {
-        var functions = tables.Create(store);
+        var functions = tables.Create(store, ordered);
+        Global? callbackSlots = null;
         var instances = new Dictionary<ScriptModule, Instance>();
         var imports = new Dictionary<(string, string), object>
         {
@@ -178,7 +179,8 @@ public sealed class Runtime : IDisposable
             [("math", "sinf")] = Function.FromCallback<float, float>(store, MathF.Sin),
             [("math", "cosf")] = Function.FromCallback<float, float>(store, MathF.Cos)
         };
-        foreach (string name in new[] { "ss_alloc", "ss_push", "ss_pop", "ss_root_get", "ss_root_set", "ss_is", "ss_vtable", "ss_interface" })
+        foreach (string name in new[] { "ss_alloc", "ss_push", "ss_pop", "ss_root_get", "ss_root_set", "ss_is", "ss_vtable", "ss_interface",
+            "ss_delegate_combine", "ss_delegate_remove", "ss_delegate_equal" })
             imports.Add(("synmer", name), Export(runtime, name));
 
         foreach (var item in ordered)
@@ -187,6 +189,8 @@ public sealed class Runtime : IDisposable
             {
                 string source = import.ModuleName, name = import.Name;
                 if (imports.TryGetValue((source, name), out var value)) return value;
+                if (source == "env" && name == "callback_slots")
+                    return callbackSlots ??= RegisterCallbackSlots();
                 if (source == "env" && item.Symbols.TryGetValue(name, out value)) return value;
                 if (item.Dependencies.TryGetValue(source, out var target) && target.Symbols.TryGetValue(name, out value))
                     return value;
@@ -210,6 +214,14 @@ public sealed class Runtime : IDisposable
             }
         }
         tables.Bind(functions, instances);
+
+        Global RegisterCallbackSlots()
+        {
+            int bytes = tables.CallbackMapSize;
+            int address = (int)Export(runtime, "ss_reserve").Invoke(bytes)!;
+            tables.WriteCallbackSlots(memory.GetSpan((uint)address, bytes));
+            return new(store, ValueKind.Int32, address, Mutability.Immutable);
+        }
     }
 
     object? InvokeRuntime(string name, params ValueBox[] arguments)

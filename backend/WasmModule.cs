@@ -36,7 +36,7 @@ internal sealed partial class WasmModule
             var methods = entries.ToDictionary(m => m.Method);
             foreach (var method in type.GetMembers().OfType<IMethodSymbol>())
             {
-                if (!Virtual(method) || !Compiler.VisibleToDerivedModule(method) && method.DeclaringSyntaxReferences.IsEmpty)
+                if (!Compiler.HasVirtualSlot(method) || !Compiler.VisibleToDerivedModule(method) && method.DeclaringSyntaxReferences.IsEmpty)
                     continue;
                 if (!methods.Remove(Compiler.MethodKey(method), out var entry) ||
                     (uint)entry.Slot >= count || entry.Signature != FunctionEmitter.Signature(method, names: false) ||
@@ -51,9 +51,6 @@ internal sealed partial class WasmModule
         data.Write(compiler.Layouts.InitialData);
     }
 
-    public static bool Virtual(IMethodSymbol method) =>
-        !method.IsStatic && (method.IsVirtual || method.IsOverride || method.IsAbstract);
-
     string ExportFunction(string id)
     {
         if (!functionExports.TryGetValue(id, out var name))
@@ -67,7 +64,7 @@ internal sealed partial class WasmModule
         if (definitions.TryGetValue(type, out var known)) return known;
         ClassInfo? info = null;
         VirtualMethod[]? interfaceMethods = null;
-        if (type.IsReferenceType && !type.IsStatic)
+        if (type.IsReferenceType && !type.IsStatic && type.TypeKind != TypeKind.Delegate)
         {
             TypeReference? parent = null;
             int count = 0;
@@ -80,12 +77,12 @@ internal sealed partial class WasmModule
             var methods = new List<VirtualMethod>();
             foreach (var method in type.GetMembers().OfType<IMethodSymbol>())
             {
-                if (!Virtual(method)) continue;
+                if (!Compiler.HasVirtualSlot(method)) continue;
                 int slot = method.OverriddenMethod is { } overridden
                     ? VirtualEntry(overridden, Compiler.Site(method)).Slot : count++;
                 var entry = new VirtualMethod(Compiler.MethodKey(method), slot,
                     FunctionEmitter.Signature(method, names: false),
-                    method.IsAbstract ? null : ExportFunction(Compiler.Methods[method].Id));
+                    method.IsAbstract ? null : ExportImplementation(method, Compiler.Site(method)));
                 virtuals.Add(method, entry);
                 methods.Add(entry);
             }
@@ -95,10 +92,14 @@ internal sealed partial class WasmModule
                 info = new(parent, type.IsAbstract, count, methods.ToArray(), InterfaceMaps(type));
         }
         GenericInstance? generic = null;
-        if (type.IsGenericType)
+        if (type.IsGenericType || Compiler.FrameworkDelegate(type))
         {
-            string digest = ScriptReference.Digest(Encoding.UTF8.GetBytes(Compiler.Site(type).ToString()));
-            generic = new(Compiler.TypeKey(type), digest, library && Compiler.VisibleToDerivedModule(type),
+            // A delegate signature is available even when the library only ships metadata.
+            var definition = type.DelegateInvokeMethod is { } invoke
+                ? Compiler.TypeKey(invoke.ReturnType) + string.Concat(invoke.Parameters.Select(p => $"|{p.RefKind}:{Compiler.TypeKey(p.Type)}"))
+                : Compiler.Site(type).ToString();
+            string digest = ScriptReference.Digest(Encoding.UTF8.GetBytes(definition));
+            generic = new(Compiler.TypeKey(type), digest, library && Compiler.IsScriptSymbol(type) && Compiler.VisibleToDerivedModule(type),
                 Compiler.Layouts.GenericStatics.GetValueOrDefault(type));
         }
         var result = new TypeDefinition(types.Count + 1,
@@ -132,9 +133,9 @@ internal sealed partial class WasmModule
                     !SymbolEqualityComparer.Default.Equals(implementation.ContainingType, type))
                     continue;
                 // A virtual implementation follows overrides, including those in future modules.
-                targets[VirtualEntry(member, site).Slot] = Virtual(implementation)
+                targets[VirtualEntry(member, site).Slot] = Compiler.HasVirtualSlot(implementation)
                     ? new(VirtualEntry(implementation, site).Slot, null)
-                    : new(null, ExportFunction(MethodName(implementation, site)));
+                    : new(null, ExportImplementation(implementation, site));
             }
             maps.Add(new(new(Compiler.Owner(contract), definition.Id), targets));
         }
@@ -150,17 +151,25 @@ internal sealed partial class WasmModule
 
     public string Call(IMethodSymbol method, SyntaxNode site, string arguments, string? virtualReceiver = null)
     {
-        if (virtualReceiver == null || !Virtual(method))
+        if (virtualReceiver == null || !Compiler.HasVirtualSlot(method))
             return $"(call {MethodName(method, site)} {arguments})";
 
         var entry = VirtualEntry(method, site);
-        int slot = entry.Slot;
-        if (!signatures.TryGetValue(entry.Signature, out var id))
-            signatures.Add(entry.Signature, id = "$sig" + signatures.Count);
+        return Indirect(entry.Signature, arguments, VirtualIndex(method, entry.Slot, virtualReceiver));
+    }
+
+    string VirtualIndex(IMethodSymbol method, int slot, string virtualReceiver)
+    {
         var start = method.ContainingType.TypeKind == TypeKind.Interface
             ? $"(call {Runtime("ss_interface")} {virtualReceiver} {TypeId(method.ContainingType)})"
             : $"(call {Runtime("ss_vtable")} {virtualReceiver})";
-        var index = slot == 0 ? start : $"(i32.add {start} (i32.const {slot}))";
+        return slot == 0 ? start : $"(i32.add {start} (i32.const {slot}))";
+    }
+
+    public string Indirect(string signature, string arguments, string index)
+    {
+        if (!signatures.TryGetValue(signature, out var id))
+            signatures.Add(signature, id = "$sig" + signatures.Count);
         return $"(call_indirect (type {id}) {arguments} {index})";
     }
 
@@ -181,6 +190,7 @@ internal sealed partial class WasmModule
 
     public string MethodName(IMethodSymbol target, SyntaxNode site)
     {
+        if (target.MethodKind == MethodKind.DelegateInvoke) return DelegateInvoker(target);
         if (Compiler.Methods.TryGetValue(target, out var local)) return local.Id;
         if (imports.TryGetValue(target, out var import)) return import.Id;
         var reference = Compiler.ImportedMethods.GetValueOrDefault(target) ??
@@ -203,7 +213,8 @@ internal sealed partial class WasmModule
     static (string Source, string Signature) RuntimeImport(string name) => name switch
     {
         "ss_alloc" or "ss_vtable" => ("synmer", "(param i32) (result i32)"),
-        "ss_is" or "ss_interface" => ("synmer", "(param i32 i32) (result i32)"),
+        "ss_is" or "ss_interface" or "ss_delegate_combine" or "ss_delegate_remove" or "ss_delegate_equal" =>
+            ("synmer", "(param i32 i32) (result i32)"),
         "ss_push" => ("synmer", "(param i32 i32 i32) (result i32)"),
         "ss_pop" => ("synmer", "(param i32)"),
         "ss_root_get" => ("synmer", "(param i64) (result i32)"),
@@ -238,6 +249,7 @@ internal sealed partial class WasmModule
             if (library && Compiler.Linkable(method))
                 links.Add(Compiler.MethodKey(method), ExportFunction(function.Id));
         }
+        functions.Append(helpers);
         foreach (var (id, name) in functionExports)
             functions.AppendLine($"(export \"{name}\" (func {id}))");
         functions.AppendLine(BindEntries(exports));
@@ -263,7 +275,9 @@ internal sealed partial class WasmModule
     {
         return JsonSerializer.SerializeToUtf8Bytes(new
         {
-            abi = Compiler.HasGenerics || sources != null ? 4 :
+            abi = types.Any(t => t.Kind == "delegate") || callbacks.Count > 0 ||
+                Compiler.References.Values.Any(r => r.Interface.Abi == 5) ? 5 :
+                Compiler.HasGenerics || sources != null ? 4 :
                 types.Any(t => t.InterfaceMethods != null) || Compiler.References.Values.Any(r => r.Interface.Abi == 3) ? 3 : 2,
             module = Compiler.Compilation.AssemblyName,
             referenceSha256 = ScriptReference.Digest(assembly),
@@ -272,7 +286,7 @@ internal sealed partial class WasmModule
             types,
             statics = Compiler.Layouts.Statics,
             data = data.ToArray(),
-            links, entries
+            links, entries, callbacks, dispatchKeys
         }, ScriptReference.Json);
     }
 }

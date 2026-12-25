@@ -52,6 +52,30 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Executi
 | FE-909、BE-315、BE-316 | `MixedInterfaceKeepsInstanceSlots` 检查混合接口的清单只含实例槽，派生类隐藏的静态方法不影响约束绑定，实例方法按实际类型派发 |
 | BE-501、BE-502 | `ExplicitImplementationsAcrossModules` 将接口、结构体、算法和调用方分别编译。在算法预实例化和源码发布两种模式下验证显式方法、泛型方法、属性读写、加法和同源不同目标的转换 |
 
+## 委托、事件与闭包
+
+[DelegateTests.cs](../../tests/DelegateTests.cs) 和 [ClosureTests.cs](../../tests/ClosureTests.cs) 通过宿主执行脚本。下列命令一并运行 [FrontendTests.cs](../../tests/FrontendTests.cs) 的 FE-408 诊断、[LoaderTests.cs](../../tests/LoaderTests.cs) 的回调清单校验和 [RuntimeAbiTests.cs](../../tests/RuntimeAbiTests.cs) 的委托节点测试。
+
+```text
+dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~DelegateTests|FullyQualifiedName~ClosureTests|DisplayName~FE-408|FullyQualifiedName~InvalidDelegateCallback|FullyQualifiedName~RuntimeAbiTests.Delegate"
+```
+
+| 契约 | 用例及验证点 |
+|---|---|
+| FE-408、BE-106、BE-315 | `MethodGroupsAndAnonymousFunctions` 在两种优化设置下检查 ABI 5、自定义泛型委托、框架委托、显式构造、匿名方法、静态 Lambda、数学函数和结构体接收者副本 |
+| FE-408、RT-314、RT-316 | `MethodGroupIdentityAndDispatch` 检查接收者只求值一次、扩展方法绑定、虚方法与接口实现的相等性，以及不同接收者和显式 `base` 绑定的区别 |
+| BE-316、RT-312、RT-314 | `StaticAbstractMethodGroups` 检查约束方法组绑定到结构体的公开实现和类的显式实现。`IndependentlySpecializedMethodGroups` 在两个模块分别特化同一泛型类，跨模块比较和移除直接绑定、接口绑定及虚方法绑定的处理函数 |
+| BE-301、BE-302、BE-303、RT-315、RT-316 | `MulticastRemovalAndEquality` 检查空列表、顺序、重复订阅、最后一个匹配子序列、未匹配和原列表不变。`MulticastArgumentsAndLastResult` 检查实参求值次数、结构体副本、可选参数、`ref/out` 写回和最后一个结构体结果 |
+| RT-315 | `RemoveLastOverlappingSubsequence` 用同一方法的不同接收者构造重叠和重复序列。`DelegateListSharing` 核对未匹配时的原地址、前缀复制和后缀共享。`DelegateTypeMismatch` 检查合并或移除不同类型的委托时触发 trap |
+| BE-305、BE-306、BE-412 | `CompoundAssignmentThroughConversions` 检查结构体与委托之间的隐式转换、属性复合赋值的求值顺序，以及右侧清空原字段时左侧仍保留读到的列表 |
+| FE-209、FE-318、FE-408 | `EventAccessorsAndConditionalInvocation` 验证经接口调用重写的访问器和空事件跳过实参。`StructEventInitializerAndCopy` 区分构造、复制和默认值。`EventChangesAffectNextInvocation` 检查静态事件在回调内增删订阅时的两次触发顺序 |
+| BE-507、RT-506、RT-603 | `DelegateLayoutAndNominalHostTypes` 核对 12 字节节点、引用偏移、宿主根保活和同签名不同委托类型的拒绝。`NullReceiverAndNullDelegateTrap` 检查绑定空接收者和调用空委托的 trap |
+| FE-109、BE-502、RT-312、RT-314 | `CrossModuleBindingsWithoutSource` 检查跨模块方法组退订、静态方法移除、仅凭引用程序集使用泛型委托和返回闭包。`PublishedGenericClosuresAndEvents` 检查源码特化的泛型事件与嵌套 Lambda |
+| FE-408、BE-207、RT-506 | `EscapingClosuresShareVariablesPerActivation` 检查参数、局部变量和 `this` 的共享、不同实例隔离及引用环回收。`NestedAndRecursiveLambdas` 检查嵌套捕获和递归。`LoopCaptureScopes` 区分 `for` 初始化变量、循环体局部变量及 `foreach` 变量。`ConstructorInitializerAndPatternVariables` 检查构造器实参中的 `out var` 和模式变量 |
+| BE-206、RT-504、RT-505、RT-506 | `InFlightEventKeepsCapturedStructAliveUntilReturn` 在首个处理函数清空事件后强制分配，验证后续处理函数捕获的结构体内引用仍可用，返回后可回收。`RepeatedCombinationAndRemovalUnderHeapPressure` 在四页内存内完成两万轮多播组合、移除和调用 |
+| BE-212、BE-311、BE-312、BE-313 | `CapturedStructAssignmentReadsOldValue` 检查赋值右侧通过闭包读取结构体旧值。`LoopConditionsAndSwitchGuards` 检查循环条件中的 `out var`、失败守卫中捕获的模式变量、`ref` 写回和跨分支 `continue` |
+| RT-314 | `InvalidDelegateCallback` 拒绝未声明的依赖、缺少的导出（含共享槽位的导出）、签名不符、同一导出或方法键的签名冲突，以及格式错误、未知或与回调冲突的派发键 |
+
 ## 前端
 
 ### 声明、表达式与诊断
@@ -73,7 +97,8 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Executi
 | FE-303、FE-304、FE-309、FE-312、FE-316、FE-317 | 接受表达式体索引器和自定义加法。拒绝引用返回索引器、未配对的相等重载、隐式使用显式转换、静态初值调用用户转换、继承密封类或框架类、未实现抽象成员、重写密封方法或 `object` 成员、record struct、ref struct、volatile、主构造器、递归构造器、静态构造器和终结器 |
 | FE-207、FE-215、FE-318、FE-511 | `MultipleInterfacesAndExplicitMembers` 覆盖菱形继承、重载、显式方法和属性。`HiddenAndReimplementedMembers` 区分成员隐藏、重新实现和重写。`InterfaceCastsAndReferenceIdentity` 检查空接口、判空、接口间转换、声明模式、对象身份和强制转换失败。接受接口上的 `init` 和静态抽象方法，拒绝缺少实现、默认实现、`static virtual`、结构体实现含实例成员的接口、装箱和框架接口 |
 | FE-401、FE-402、FE-403、FE-404、FE-405 | `CallsAndCopies` 验证递归、重载、命名与默认实参、值副本、同址 ref、in 右值、out 声明和丢弃槽。`ViewsAndBounds` 接受 scoped 按值视图。拒绝 ref 类引用和 scoped ref 视图 |
-| FE-406、FE-407、FE-408、FE-409、FE-410 | 拒绝 `ref readonly` 类引用参数、ref 局部与返回、局部函数、Lambda、变长参数和 async |
+| FE-406、FE-407、FE-409、FE-410 | 拒绝 `ref readonly` 类引用参数、ref 局部与返回、局部函数、变长参数和 async |
+| FE-408 | 接受显式指定或由 `var` 推断的 `Func`。拒绝委托引用返回、按引用传递类、变体声明，以及赋值、`??`、类型测试、模式匹配、方法组参数和返回值、重写返回值中的委托变体转换。拒绝异步 Lambda、非常量静态事件初值、非法捕获、从外部触发事件、不匹配的方法组和值类型接收者的扩展方法组 |
 | FE-501、FE-502、FE-503、FE-504、FE-505、FE-506 | `CallsAndCopies`、`ViewsAndBounds`、`BranchesAndLoops` 及数值测试覆盖赋值、自增、移位、短路、受检运算和转换。拒绝浮点取余、常量溢出及未受检的动态浮点转整数 |
 | FE-507、FE-508、FE-509、FE-510、FE-514 | `BranchesAndLoops` 验证循环、跳转、多标签、无匹配及空语句。`ViewsAndBounds` 验证只读视图遍历。接受布尔或带 `when` 的 `switch` 以及直接遍历内联数组，拒绝按引用遍历 |
 | FE-215、FE-511、FE-512、FE-513、FE-515 | `ReferenceConversions` 检查向上转型、跨层 `is` 类型测试和局部变量绑定、`as`、强制向下转型、空值和不兼容引用 trap。接受 `is null`，拒绝带成员条件的属性模式、含 decimal 的常量模式、goto、throw 和 using 资源语句 |
@@ -150,7 +175,7 @@ dotnet test tests/SynmerScript.Tests.csproj --filter "FullyQualifiedName~Executi
 | FE-307、BE-309 | `ConstructorCopiesOtherReadonlyFields` 验证实例构造器中对其他对象的只读字段和静态只读字段调用自增方法后，两个原值仍为 0。`ReadonlyFieldReceiversDuringInitialization` 在两种优化设置下检查泛型类和只读结构体的构造器及 `init` 访问器，区分直接访问、`this` 的局部别名、继承字段和嵌套字段 |
 | BE-310、BE-311、BE-312、BE-313 | `BranchesAndLoops` 验证短路与按位布尔运算的不同副作用、未选分支除零、for 迭代部分、后测循环和只求值一次的 switch。`ContinueClearsBranchAndConditionRoots` 验证跨层 continue |
 | BE-314 | `ViewsAndBounds` 和 `ViewAndIterationKeepOwner` 检查空视图、集合快照、循环中改写原视图及回收期间所有者存活 |
-| BE-211、BE-315、BE-412 | 通过 `ChecksSource` 验证数组、字符串、Lambda、async、throw 和 decimal 等源码在编译期被拒绝 |
+| BE-211、BE-315、BE-412 | 通过 `ChecksSource` 验证数组、字符串、async、throw 和 decimal 等源码在编译期被拒绝 |
 | BE-106、BE-109、BE-201、BE-305、BE-315 | `MultipleInterfacesAndExplicitMembers` 在两种优化设置下检查 ABI 3、共享父接口去重、实现类大小、`ss_interface` 和 `call_indirect`，并执行多接口属性读写 |
 | BE-206、BE-301、BE-302、BE-303、BE-315 | `TypedCallKeepsReceiverAlive` 在两页内存中用后续实参清空原引用并触发回收，验证接收者只求值一次、可选参数、`ref` 写回及结构体结果 |
 

@@ -7,8 +7,10 @@ namespace SynmerScript.Host;
 // can use different local type numbers and Wasm export names.
 internal sealed class GenericInstances
 {
+    public readonly record struct Alias(ScriptModule Module, int Id, (string Original, string Local)[] Functions);
+
     public int TypeCount { get; }
-    public Dictionary<(ScriptModule, int), (ScriptModule Module, int Id)> Aliases { get; } = [];
+    public Dictionary<(ScriptModule, int), Alias> Aliases { get; } = [];
 
     public GenericInstances(List<ScriptModule> modules)
     {
@@ -25,15 +27,18 @@ internal sealed class GenericInstances
                 int id = type.GetProperty("id").GetInt32();
                 if (seen.TryAdd(key, (module, id, type))) continue;
                 var first = seen[key];
-                if (first.Module == module || !JsonNode.DeepEquals(Contract(first.Module, first.Type), Contract(module, type)))
+                var original = new List<string>();
+                var local = new List<string>();
+                if (first.Module == module || !JsonNode.DeepEquals(
+                    Contract(first.Module, first.Type, original), Contract(module, type, local)))
                     throw new InvalidDataException($"Conflicting generic instance '{key}' in {first.Module.Name} and {module.Name}.");
-                Aliases.Add((module, id), (first.Module, first.Id));
+                Aliases.Add((module, id), new(first.Module, first.Id, original.Count == 0 ? [] : original.Zip(local).ToArray()));
                 TypeCount--;
             }
         }
     }
 
-    JsonNode Contract(ScriptModule module, JsonElement type)
+    JsonNode Contract(ScriptModule module, JsonElement type, List<string> functions)
     {
         var node = JsonObject.Create(type)!;
         node.Remove("id");
@@ -52,14 +57,23 @@ internal sealed class GenericInstances
             reference["id"] = canonical.Id;
         }
 
+        // Matching contracts pair concrete exports in declaration order, even
+        // when the modules use different names for the same implementation.
+        void NormalizeFunction(JsonNode? member)
+        {
+            if (member?["function"] is not { } name) return;
+            functions.Add(name.GetValue<string>());
+            member["function"] = true;
+        }
+
         if (info["base"] is { } parent) NormalizeReference(parent);
         foreach (var method in info["methods"]!.AsArray())
-            if (method!["function"] != null) method["function"] = true;
+            NormalizeFunction(method);
         foreach (var map in info["interfaces"]!.AsArray())
         {
             NormalizeReference(map!["interface"]!);
             foreach (var target in map["targets"]!.AsArray())
-                if (target?["function"] != null) target["function"] = true;
+                NormalizeFunction(target);
         }
         return node;
     }

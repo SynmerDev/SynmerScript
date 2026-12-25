@@ -18,7 +18,8 @@ partial class FunctionEmitter
         int align = view ? 4 : compiler.Layouts.AlignmentOf(type);
         int start = (frameSize + align - 1) & -align;
         if (start > 16 * 1024 * 1024 - Size(type))
-            throw Error(Compiler.Site(method), "Method frame exceeds 16 MiB.");
+            throw Compiler.Error(function.Body?.Syntax ?? method.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax(),
+                "Method frame exceeds 16 MiB.");
         frameSize = start + Size(type);
         // A view stores address, length and the heap owner that keeps the interior address valid.
         foreach (int offset in RootOffsets(type))
@@ -35,8 +36,15 @@ partial class FunctionEmitter
         {
             compiler.RequireType(type, site, allowView: true);
             if (variable.RefKind != RefKind.None) throw Error(site, "Ref locals are unsupported.");
-            var slot = Scalar(type) != None && !compiler.NeedsAddress(variable)
-                ? new(type, Temp(Representation(type)), Local: true) : Allocate(type, temporary: false);
+            Slot slot;
+            if (compiler.Captured(variable))
+            {
+                slot = DeclareCell(type, out var root);
+                cellRoots.Add(variable, root);
+            }
+            else if (Scalar(type) != None && !compiler.NeedsAddress(variable))
+                slot = new(type, Temp(Representation(type)), Local: true);
+            else slot = Allocate(type, temporary: false);
             variables.Add(variable, slot);
         }
     }
@@ -51,7 +59,7 @@ partial class FunctionEmitter
         {
             // An existing value must keep its roots until the RHS finishes. Views
             // can also alias its inline storage without naming the local.
-            if (!initializing && RootOffsets(slot.Type).Count != 0) return false;
+            if (!initializing && (compiler.Captured(local) || RootOffsets(slot.Type).Count != 0)) return false;
             foreach (var op in value.DescendantsAndSelf())
             {
                 if (op is ILocalReferenceOperation r && SymbolEqualityComparer.Default.Equals(r.Local, local)) return false;
@@ -102,21 +110,21 @@ partial class FunctionEmitter
     }
 
     bool IsLocation(IOperation op) => op is ILocalReferenceOperation or IParameterReferenceOperation
-        or IInstanceReferenceOperation or IFieldReferenceOperation or IInlineArrayAccessOperation ||
+        or IInstanceReferenceOperation or IFieldReferenceOperation or IEventReferenceOperation or IInlineArrayAccessOperation ||
         op is IPropertyReferenceOperation { Property.IsIndexer: true } p && compiler.IsView(p.Instance?.Type);
 
     Slot Location(IOperation op, string? owner = null)
     {
         switch (op)
         {
-            case ILocalReferenceOperation local: return variables[local.Local];
-            case IParameterReferenceOperation p: return variables[p.Parameter];
+            case ILocalReferenceOperation local: return Variable(local.Local);
+            case IParameterReferenceOperation p: return Variable(p.Parameter);
             case IInstanceReferenceOperation instance:
                 return new(Closed(instance.Type!), Receiver(instance));
-            case IFieldReferenceOperation field:
-                var symbol = binding.Member(field.Field);
+            case IMemberReferenceOperation field when field.Member is IFieldSymbol or IEventSymbol:
+                var symbol = binding.Member(field.Member);
                 if (!compiler.Layouts.Offsets.TryGetValue(symbol, out int offset))
-                    throw Error(op.Syntax, $"Unsupported field '{field.Field}'.");
+                    throw Error(op.Syntax, $"Unsupported field '{symbol}'.");
                 string address;
                 if (field.Instance == null) address = module.StaticBase(symbol.ContainingType);
                 else if (Closed(field.Instance.Type!).IsReferenceType)
@@ -126,7 +134,7 @@ partial class FunctionEmitter
                     if (owner != null) address = $"(local.tee {owner} {address})";
                 }
                 else address = StorageAddress(field.Instance, owner);
-                return new(symbol.Type, Add(address, offset));
+                return new(Compiler.StorageType(symbol), Add(address, offset));
             case IInlineArrayAccessOperation inline:
                 var layout = compiler.Layouts.Types[(INamedTypeSymbol)Closed(inline.Instance.Type!)];
                 return Element(op, StorageAddress(inline.Instance, owner), I32(layout.Length), inline.Argument);
@@ -139,13 +147,20 @@ partial class FunctionEmitter
             default:
                 throw Error(op.Syntax, $"Unsupported storage location '{op.Kind}'.");
         }
+
+        Slot Variable(ISymbol symbol)
+        {
+            var slot = variables[symbol];
+            return owner != null && compiler.Captured(symbol)
+                ? slot with { Place = $"(local.tee {owner} {slot.Place})" } : slot;
+        }
     }
 
     string StorageAddress(IOperation op, string? owner = null) =>
         IsLocation(op) ? Location(op, owner).Place : Value(op);
 
     string Receiver(IInstanceReferenceOperation op) => op.ReferenceKind == InstanceReferenceKind.ImplicitReceiver
-        ? initializerReceiver ?? throw Error(op.Syntax, "Invalid initializer receiver.") : Get("$this");
+        ? initializerReceiver ?? throw Error(op.Syntax, "Invalid initializer receiver.") : thisReceiver;
 
     Slot Element(IOperation op, string data, string length, IOperation index)
     {
@@ -217,8 +232,7 @@ partial class FunctionEmitter
             write = Increment(inc, input);
         }
         else if (op is ICompoundAssignmentOperation compound)
-            write = compound.OperatorMethod != null || compound.InConversion.IsUserDefined || compound.OutConversion.IsUserDefined
-                ? CompoundOperator(compound, slot) : Compound(compound, Read(slot), Value(rhs!));
+            write = CompoundOperator(compound, slot);
         else
             write = Value(rhs!);
         if (!postfix)
